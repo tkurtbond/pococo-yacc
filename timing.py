@@ -20,3 +20,4 @@ for f in sorted(glob.glob(f'{d}/s2/*.txt')):
         bad += 1
         if bad < 5: print(f, y, c)
 print(d, 'for/if actions:', tot, 'files with different timing:', bad)
+sys.exit(1 if bad else 0)

@@ -3,7 +3,7 @@
 # tokens (and exit status) on each file; prints a class per file:
 # ALL (all three same), POR (poroff alone differs), MINE (mine alone
 # differs), BOTH (each differs from the other two), and the diffs with -v
-top=$(cd "$(dirname "$0")" && pwd); w=$top/cmpout/3; mkdir -p $w
+top=$(cd "$(dirname "$0")" && pwd); w=${CMP3DIR:-$top/cmpout/3}; mkdir -p $w
 lang=$1; shift
 # A FILE that isn't found here is taken relative to $POROFF, poroff's
 # source tree (the file lists name its test/cases that way); one that

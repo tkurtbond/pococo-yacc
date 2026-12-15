@@ -28,3 +28,4 @@ for f in sorted(glob.glob(os.path.join(d, 's2', '*.txt'))):
         else: bad.append(f)
 print(dict(st)); print('Coco lag in tokens:', dict(lags))
 for f in bad[:10]: print(f)
+sys.exit(1 if bad else 0)

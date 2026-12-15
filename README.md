@@ -21,32 +21,24 @@ them. They find the other trees through these variables:
 | `POCOCO` | a built pococo-r checkout (`$POCOCO/build/pococo`) |
 | `POCLIB` | the poc library directory (default `$HOME/.local/lib/poc`) |
 
-You also need bison, gcc, flex (for the C oracles), poc and Python 3.
+You also need GNU make 4.3 or later, bison, gcc, flex, poc and Python 3.
 
 ## Building and checking
 
-Run these from the top of the repository.
-
 ```sh
-# Token-name builds: bison's trace parser, sentences, poCoco/R parser
-for x in pic:pic/picy.y grap:grap/grap.y eqn:eqn/e.y; do
-  n=${x%%:*}
-  python3 ytool.py trace "$HEIRLOOM/${x#*:}" $n/t.y
-  (cd $n && bison -y -o t.c t.y && gcc -O -w -o ytrace t.c)
-  python3 ytool.py gen "$HEIRLOOM/${x#*:}" 2000 1 $n/s2
-done
-./build.sh Pic pic; ./build.sh Grap grap; ./build.sh E eqn
-python3 cmp.py pic; python3 timing.py pic     # and grap, eqn
-
-# Hand-written lexers, C oracles and poroff drivers
-./mkpiclex.sh; ./mkgraplex.sh; ./mkeqnlex.sh
-oracle/mkpic.sh; oracle/mkpicfull.sh; oracle/mkgrap.sh; oracle/mkeqn.sh
-poroff/mkpor.sh
-
-# Three-way comparisons; the r3*.txt files are the recorded results
-./cmp3.sh pic $(cat picfiles)
-./cmp3.sh pic fuzzpic/*
+export HEIRLOOM=... POROFF=... POCOCO=...
+make all sentences    # parsers, lexers, C oracles, poroff dumpers, sentences
+make check            # every check; make help lists the others
 ```
+
+`make check-grammars` runs both parsers on 2000 generated sentences per
+language and requires the same rule labels, the same error token, and
+the same timing for the actions that steer the lexer.
+`make check-lexers` and `make check-fuzz` run the C lexer, the
+hand-written one and poroff's on the test files and on the fuzz inputs,
+and compare each file's class (ALL, POR, MINE, CONLY, BOTH) with the
+recorded `r3*.txt`. `make clean` removes everything generated. After
+changing poroff, rebuild its dumpers with `make rebuild-poroff`.
 
 The pic and grap oracles and poroff's drivers run `sh` commands found
 in their input, so never feed them input with `sh` lines you have not
