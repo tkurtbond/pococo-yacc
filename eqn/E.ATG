@@ -1,0 +1,159 @@
+COMPILER E
+(* eqn's grammar (Heirloom eqn/e.y) as LL(1), on named tokens. Each
+   action prints the label of the e.y rule bison would reduce there. *)
+IMPORT Out;
+  PROCEDURE P(s: ARRAY OF CHAR);
+  BEGIN Out.String(s); Out.Ln
+  END P;
+TOKENS
+  LINEUP
+  OVER
+  MARK
+  FAT
+  SQRT
+  LBRACE
+  RBRACE
+  MATRIX
+  LCOL
+  CCOL
+  RCOL
+  COL
+  INT
+  FWD
+  UP
+  BACK
+  DOWN
+  HAT
+  VEC
+  DYAD
+  BAR
+  UNDER
+  DOT
+  TILDE
+  DOTDOT
+  FROM_
+  TO_
+  LEFT
+  RIGHT
+  ABOVE
+  LPILE
+  CPILE
+  PILE
+  RPILE
+  SIZE
+  ROMAN
+  ITALIC
+  BOLD
+  FONT
+  SUB
+  SUP
+  QTEXT
+  CONTIG
+  SPACE
+  THIN
+  TAB
+  SUM
+  PROD
+  UNION
+  INTER
+PRODUCTIONS
+  E = ( Eqn (. P("stuff.1") .) | (. P("stuff.3") .) ).
+
+  Eqn =
+    ( Box1 | LINEUP (. P("eqn.4") .) )
+    { Box1 (. P("eqn.2") .)
+    | LINEUP Box1 (. P("lineupbox.1"); P("eqn.3") .)
+    }.
+
+  (* FROM and TO, the lowest, right associative. A FROM's first operand
+     takes no TO: a TO after it is the FROM's tbox. *)
+  Box1 = Box2
+    [ From FromOp TBox (. P("box.20") .)
+    | To Box1 (. P("box.21") .)
+    ].
+  FromOp = Box2 [ From FromOp TBox (. P("box.20") .) ].
+  TBox = ( To Box1 (. P("tbox.1") .) | (. P("tbox.2") .) ).
+
+  (* OVER, left associative *)
+  Box2 = Box3 { OVER Box3 (. P("box.1") .) }.
+
+  (* SUB and SUP, right associative. A SUB's operand takes no SUP: a
+     SUP after it is the SUB's sbox. *)
+  Box3 = Box4
+    [ Sub SubOp ( Sup Box3 (. P("sbox.1"); P("box.11") .) | (. P("box.12") .) )
+    | Sup Box3 (. P("box.13") .)
+    ].
+  SubOp = Box4
+    [ Sub SubOp ( Sup Box3 (. P("sbox.1"); P("box.11") .) | (. P("box.12") .) ) ].
+
+  (* diacritics, postfix, the highest *)
+  Box4 = Prim { Diacrit (. P("box.22") .) }.
+
+  Prim =
+      MARK Box1 (. P("box.2") .)
+    | Size Box4 (. P("box.3") .)
+    | Font Box4 (. P("box.4") .)
+    | FAT Box4 (. P("box.5") .)
+    | SQRT Box3 (. P("box.6") .)
+    | Lpile LBRACE List RBRACE (. P("box.7") .)
+    | Cpile LBRACE List RBRACE (. P("box.8") .)
+    | Rpile LBRACE List RBRACE (. P("box.9") .)
+    | Pile LBRACE List RBRACE (. P("box.10") .)
+    | Int
+      ( Sub SubOp ( Sup Box3 (. P("sbox.1"); P("box.14") .) | (. P("box.15") .) )
+      | Sup Box3 (. P("box.16") .)
+      | (. P("box.17") .)
+      )
+    | Left Eqn Right (. P("box.18") .)
+    | Pbox
+    | Fwd Box4 (. P("box.23") .)
+    | Up Box4 (. P("box.24") .)
+    | Back Box4 (. P("box.25") .)
+    | Down Box4 (. P("box.26") .)
+    | Matrix LBRACE Column { Column } RBRACE (. P("box.27") .)
+    .
+
+  Matrix = MATRIX (. P("matrix.1") .).
+  Column =
+      LCOL (. P("lcol.1") .) LBRACE List RBRACE (. P("column.1") .)
+    | CCOL (. P("ccol.1") .) LBRACE List RBRACE (. P("column.2") .)
+    | RCOL (. P("rcol.1") .) LBRACE List RBRACE (. P("column.3") .)
+    | COL (. P("col.1") .) LBRACE List RBRACE (. P("column.4") .)
+    .
+  Int = INT (. P("int.1") .).
+  Fwd = FWD Text (. P("fwd.1") .).
+  Up = UP Text (. P("up.1") .).
+  Back = BACK Text (. P("back.1") .).
+  Down = DOWN Text (. P("down.1") .).
+  Diacrit =
+      HAT (. P("diacrit.1") .) | VEC (. P("diacrit.2") .)
+    | DYAD (. P("diacrit.3") .) | BAR (. P("diacrit.4") .)
+    | UNDER (. P("diacrit.5") .) | DOT (. P("diacrit.6") .)
+    | TILDE (. P("diacrit.7") .) | DOTDOT (. P("diacrit.8") .).
+  From = FROM_ (. P("from.1") .).
+  To = TO_ (. P("to.1") .).
+  Left = LEFT ( Text (. P("left.1") .) | LBRACE (. P("left.2") .) ).
+  Right =
+    ( RIGHT ( Text (. P("right.1") .) | RBRACE (. P("right.2") .) )
+    | (. P("right.3") .)
+    ).
+  List = Eqn (. P("list.1") .) { ABOVE Eqn (. P("list.2") .) }.
+  Lpile = LPILE (. P("lpile.1") .).
+  Cpile = CPILE (. P("cpile.1") .).
+  Pile = PILE (. P("pile.1") .).
+  Rpile = RPILE (. P("rpile.1") .).
+  Size = SIZE Text (. P("size.1") .).
+  Font =
+      ROMAN (. P("font.1") .) | ITALIC (. P("font.2") .)
+    | BOLD (. P("font.3") .) | FONT Text (. P("font.4") .).
+  Sub = SUB (. P("sub.1") .).
+  Sup = SUP (. P("sup.1") .).
+  Pbox =
+      LBRACE Eqn RBRACE (. P("pbox.1") .)
+    | QTEXT (. P("pbox.2") .) | CONTIG (. P("pbox.3") .)
+    | SPACE (. P("pbox.4") .) | THIN (. P("pbox.5") .)
+    | TAB (. P("pbox.6") .) | SUM (. P("pbox.7") .)
+    | PROD (. P("pbox.8") .) | UNION (. P("pbox.9") .)
+    | INTER (. P("pbox.10") .).
+  Text = CONTIG | QTEXT.
+END E.

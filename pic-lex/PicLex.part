@@ -1,0 +1,952 @@
+%WHAT
+pic's lexer by hand: Heirloom pic's picl.l, with the input side of
+  input.c and main.c's getdata. NextPicture skips a document's text to
+  its next .PS line; Scan then gives the picture's tokens, and EOF at its
+  .PE. Macros (define, undef, $1 arguments), the bodies of do, then and
+  else, and copy thru's body are read here, as picl.l reads them; for
+  loops, if, copy "file" and sh's commands are the parser's work, or
+  the shell's, and are not run
+%IMPORTS
+%CONSTS
+  (*input.c's sources*)
+  SFile = 0; SString = 1; SMacro = 2; SChar = 3; SDead = 4;  (*SDead: a character yyerror threw away*)
+  maxSrc = 50; maxFrames = 10; maxArgs = 20; argBufLen = 4096; fbLen = 4096;
+  cbufLen = 500;  (*picl.l's CBUFLEN: the longest string*)
+  noCh = -2;  (*what reading gives at a 0X, or once the input cannot go on*)
+  (*picl.l's start conditions*)
+  A = 0; Str = 1; Def = 2; Xsc = 3; Br = 4; Thru = 5; Sh = 6;
+%TYPES
+  (*One of input.c's sources: the document, a string, a macro's body,
+    a character pushed back*)
+  Src = RECORD
+    kind: INTEGER;
+    s: String; i: LONGINT;  (*the text and where in it, for SString and SMacro*)
+    ch: Char  (*for SChar*)
+  END;
+
+  (*A macro call's arguments: argStart[n] the offset in buf of $n+1's
+    text, ending in 0X. Like input.c's args, a frame's buf is reused by
+    the next call at its depth.*)
+  Frame = RECORD
+    buf: String;
+    argStart: ARRAY maxArgs OF LONGINT
+  END;
+
+  (*A name defined with define, or "nameless", copy thru's body*)
+  Macro = POINTER TO MacroDesc;
+  MacroDesc = RECORD
+    name, body: String;
+    next: Macro
+  END;
+
+  (*A document being read: the input, or a file named by .PS <file*)
+  Doc = POINTER TO DocDesc;
+  DocDesc = RECORD
+    b: Buffer;
+    line: LONGINT;
+    up: Doc
+  END;
+
+  Scanner* = POINTER TO ScannerDesc;
+  ScannerDesc* = RECORD
+    buffer*: Buffer;
+    errors*: Errors;
+    fatal*: BOOLEAN;  (*the input cannot go on, as after pic's FATAL: Scan gives EOF*)
+    anyerr*: LONGINT;  (*pictures with an error or warning: pic's exit status*)
+    synerr: BOOLEAN;  (*this picture has had one*)
+    tokens, pt: Token;  (*for Peek*)
+    doc: Doc;
+    ended: BOOLEAN;  (*the picture's .PE is read: Scan gives EOF until NextPicture*)
+    nul: BOOLEAN;  (*a 0X was read, which flex takes for the input's end, for good*)
+    src: ARRAY maxSrc OF Src; nsrc: INTEGER;  (*the sources; src[0] the document*)
+    frame: ARRAY maxFrames OF Frame; argfp: INTEGER;
+    fb: ARRAY fbLen OF CHAR; nfb: INTEGER;  (*flex's buffer: read, not yet scanned; a stack*)
+    bol: BOOLEAN;  (*at a line's start, for picl.l's ^ rules*)
+    state: INTEGER;  (*picl.l's start condition*)
+    ifsw: BOOLEAN;  (*an if is being read: then is THENSTR, not ATTR*)
+    shDelim: Char;  (*what ends sh's command*)
+    macros: Macro;
+    cbuf: ARRAY 4096 OF CHAR; clen: LONGINT;  (*a string being read*)
+    tx: String; tlen, acc: LONGINT  (*the text read for a token, and the part accepted*)
+  END;
+%VARS
+  vars: ARRAY 20 OF ARRAY 12 OF CHAR;  (*main.c's defaults: pic's variables before any picture*)
+%BODY
+(* ---------- Scanner ---------- *)
+
+PROCEDURE ^ (s: Scanner) PushString(str: String);
+
+(*input.c's yyerror, which WARNING and FATAL call: the first in a
+  picture throws away the characters pushed back, and the rest of the
+  document's line, and has ".PE" read next*)
+PROCEDURE (s: Scanner) YyError(msg, arg: ARRAY OF CHAR);
+  VAR i: INTEGER; n: LONGINT; c: Char; pe: String;
+BEGIN
+  IF s.synerr THEN RETURN END;
+  Err.String("pic: "); Err.String(msg); Err.String(arg); Err.Ln;
+  FOR i := 1 TO s.nsrc DO IF s.src[i].kind = SChar THEN s.src[i].kind := SDead END END;
+  n := 0;  (*fgets, into 200 bytes*)
+  REPEAT c := s.doc.b.Read(); INC(n) UNTIL (c = EOF) OR (c = EOL) OR (n = 199);
+  IF c = EOL THEN INC(s.doc.line) END;
+  pe := NewString("x.PEx"); pe[0] := 0AX; pe[4] := 0AX; s.PushString(pe);
+  s.synerr := TRUE; INC(s.anyerr)
+END YyError;
+
+PROCEDURE (s: Scanner) Fatal(msg, arg: ARRAY OF CHAR);
+BEGIN
+  IF ~s.fatal THEN s.YyError(msg, arg); s.fatal := TRUE END
+END Fatal;
+
+PROCEDURE (s: Scanner) Warn(msg, arg: ARRAY OF CHAR);
+BEGIN s.YyError(msg, arg)
+END Warn;
+
+(* ---------- input.c's sources ---------- *)
+
+PROCEDURE (s: Scanner) Push(kind: INTEGER; str: String; i: LONGINT);
+BEGIN
+  IF s.nsrc + 1 >= maxSrc THEN s.Fatal("inputs nested too deep", "")
+  ELSE
+    INC(s.nsrc); s.src[s.nsrc].kind := kind; s.src[s.nsrc].s := str; s.src[s.nsrc].i := i
+  END
+END Push;
+
+(*input.c's pbstr*)
+PROCEDURE (s: Scanner) PushString(str: String);
+BEGIN s.Push(SString, str, 0)
+END PushString;
+
+(*input.c's unput*)
+PROCEDURE (s: Scanner) Unput(c: Char);
+BEGIN s.Push(SChar, NIL, 0); s.src[s.nsrc].ch := c
+END Unput;
+
+(*input.c's input and nextchar: the next character of the sources*)
+PROCEDURE (s: Scanner) In(): Char;
+  VAR c: Char; n: LONGINT; d: Doc;
+BEGIN
+  LOOP
+    IF s.fatal THEN RETURN noCh END;
+    CASE s.src[s.nsrc].kind OF
+    | SChar: c := s.src[s.nsrc].ch; DEC(s.nsrc); RETURN c
+    | SDead: DEC(s.nsrc)
+    | SString:
+        c := ORD(s.src[s.nsrc].s[s.src[s.nsrc].i]); INC(s.src[s.nsrc].i);
+        IF c = 0 THEN DEC(s.nsrc)
+        ELSE
+          IF s.src[s.nsrc].s[s.src[s.nsrc].i] = 0X THEN DEC(s.nsrc) END;  (*empty, so pop*)
+          RETURN c
+        END
+    | SMacro:
+        c := ORD(s.src[s.nsrc].s[s.src[s.nsrc].i]); INC(s.src[s.nsrc].i);
+        IF c = 0 THEN
+          DEC(s.argfp);
+          IF s.argfp < 0 THEN s.Fatal("argfp underflow", "") END;
+          DEC(s.nsrc)
+        ELSIF (c = ORD("$")) & (s.src[s.nsrc].s[s.src[s.nsrc].i] >= "0")
+            & (s.src[s.nsrc].s[s.src[s.nsrc].i] <= "9") THEN
+          n := 0;
+          WHILE (s.src[s.nsrc].s[s.src[s.nsrc].i] >= "0") & (s.src[s.nsrc].s[s.src[s.nsrc].i] <= "9") DO
+            n := 10 * n + ORD(s.src[s.nsrc].s[s.src[s.nsrc].i]) - ORD("0"); INC(s.src[s.nsrc].i)
+          END;
+          IF (n > 0) & (n <= maxArgs) THEN
+            s.Push(SString, s.frame[s.argfp].buf, s.frame[s.argfp].argStart[n - 1])
+          END
+        ELSE RETURN c
+        END
+    | SFile:
+        d := s.doc; c := d.b.Read();
+        IF c = EOF THEN s.Fatal("end of file inside .PS/.PE", ""); RETURN noCh END;
+        IF c = EOL THEN INC(d.line) END;
+        RETURN c
+    END
+  END
+END In;
+
+(* ---------- flex's buffer ---------- *)
+
+(*The next character flex scans: one it has read already, or the next
+  of the sources. A 0X is the input's end to flex (picl.l's YY_INPUT),
+  and from then on it reads nothing more.*)
+PROCEDURE (s: Scanner) Get(): Char;
+  VAR c: Char;
+BEGIN
+  IF s.nul OR s.fatal THEN RETURN noCh END;
+  IF s.nfb > 0 THEN DEC(s.nfb); c := ORD(s.fb[s.nfb]) ELSE c := s.In() END;
+  IF c = 0 THEN s.nul := TRUE; c := noCh END;
+  RETURN c
+END Get;
+
+(*Give c back to flex's buffer, to be scanned again*)
+PROCEDURE (s: Scanner) Back(c: Char);
+BEGIN
+  IF c >= 0 THEN
+    IF s.nfb = fbLen THEN s.Fatal("flex's buffer overflowed", "")
+    ELSE s.fb[s.nfb] := CHR(c); INC(s.nfb)
+    END
+  END
+END Back;
+
+(*Read a character into the token's text*)
+PROCEDURE (s: Scanner) Add(): Char;
+  VAR c: Char; new: String; i: LONGINT;
+BEGIN
+  c := s.Get();
+  IF c >= 0 THEN
+    IF s.tlen + 1 >= LEN(s.tx^) THEN
+      NEW(new, 2 * LEN(s.tx^));
+      FOR i := 0 TO s.tlen - 1 DO new[i] := s.tx[i] END;
+      s.tx := new
+    END;
+    s.tx[s.tlen] := CHR(c); INC(s.tlen)
+  END;
+  RETURN c
+END Add;
+
+(*The text read so far is a token, should no longer one match*)
+PROCEDURE (s: Scanner) Accept;
+BEGIN s.acc := s.tlen
+END Accept;
+
+(*End the token at the longest text accepted, giving back the rest, as
+  flex backs up; and note whether it ends a line, for the ^ rules*)
+PROCEDURE (s: Scanner) Finish;
+BEGIN
+  WHILE s.tlen > s.acc DO DEC(s.tlen); s.Back(ORD(s.tx[s.tlen])) END;
+  s.tx[s.tlen] := 0X;
+  IF s.tlen > 0 THEN s.bol := s.tx[s.tlen - 1] = 0AX END
+END Finish;
+
+(*flex's input(), for picl.l's actions*)
+PROCEDURE (s: Scanner) FlexInput(): Char;
+  VAR c: Char;
+BEGIN
+  c := s.Get(); s.bol := c = EOL;
+  RETURN c
+END FlexInput;
+
+(* ---------- input.c's macros ---------- *)
+
+PROCEDURE (s: Scanner) Find(name: ARRAY OF CHAR): Macro;
+  VAR m: Macro;
+BEGIN
+  m := s.macros;
+  WHILE (m # NIL) & (m.name^ # name) DO m := m.next END;
+  RETURN m
+END Find;
+
+PROCEDURE IsVar(name: ARRAY OF CHAR): BOOLEAN;
+  VAR i: INTEGER;
+BEGIN
+  i := 0; WHILE (i < LEN(vars)) & (vars[i] # name) DO INC(i) END;
+  RETURN i < LEN(vars)
+END IsVar;
+
+(*A String holding tx[beg] to tx[end-1]*)
+PROCEDURE Sub(VAR tx: ARRAY OF CHAR; beg, end: LONGINT): String;
+  VAR r: String; i: LONGINT;
+BEGIN
+  NEW(r, end - beg + 1);
+  FOR i := beg TO end - 1 DO r[i - beg] := tx[i] END;
+  r[end - beg] := 0X;
+  RETURN r
+END Sub;
+
+(*input.c's delimstr: the text between a delimiter and its mate*)
+PROCEDURE (s: Scanner) DelimStr(what: ARRAY OF CHAR): String;
+  VAR c, delim, rdelim: Char; deep: INTEGER; buf, new: String; n, i: LONGINT;
+BEGIN
+  REPEAT delim := s.In() UNTIL (delim # ORD(" ")) & (delim # 9) & (delim # EOL);
+  IF delim = ORD("{") THEN rdelim := ORD("}") ELSE rdelim := delim END;
+  deep := 1; NEW(buf, 1000); n := 0;
+  LOOP
+    c := s.In();
+    IF c < 0 THEN EXIT END;
+    IF c = rdelim THEN DEC(deep); IF deep = 0 THEN EXIT END END;
+    IF c = delim THEN INC(deep) END;
+    IF n + 1 >= LEN(buf^) THEN
+      NEW(new, 2 * LEN(buf^)); FOR i := 0 TO n - 1 DO new[i] := buf[i] END; buf := new
+    END;
+    buf[n] := CHR(c); INC(n)
+  END;
+  IF c < 0 THEN s.Fatal("end of file in ", what) END;  (*nothing if the sources' end came first*)
+  RETURN Sub(buf^, 0, n)
+END DelimStr;
+
+(*Make name a macro with body*)
+PROCEDURE (s: Scanner) Install(name: ARRAY OF CHAR; body: String): Macro;
+  VAR m: Macro;
+BEGIN
+  m := s.Find(name);
+  IF m = NIL THEN NEW(m); m.name := NewString(name); m.next := s.macros; s.macros := m END;
+  m.body := body;
+  RETURN m
+END Install;
+
+(*input.c's definition*)
+PROCEDURE (s: Scanner) Definition(name: ARRAY OF CHAR);
+  VAR body: String; m: Macro;
+BEGIN
+  body := s.DelimStr("definition");
+  IF IsVar(name) THEN s.Warn(name, " used as variable and definition")
+  ELSE m := s.Install(name, body)
+  END
+END Definition;
+
+(*input.c's addnewline*)
+PROCEDURE AddNewline(m: Macro);
+  VAR n, i: LONGINT; new: String;
+BEGIN
+  n := 0; WHILE m.body[n] # 0X DO INC(n) END;
+  IF (n = 0) OR (m.body[n - 1] # 0AX) THEN
+    NEW(new, n + 2); FOR i := 0 TO n - 1 DO new[i] := m.body[i] END;
+    new[n] := 0AX; new[n + 1] := 0X; m.body := new
+  END
+END AddNewline;
+
+(*input.c's copythru: the macro thru names, or its body, read here*)
+PROCEDURE (s: Scanner) CopyThru(name: ARRAY OF CHAR): Macro;
+  VAR m: Macro;
+BEGIN
+  m := s.Find(name);
+  IF m = NIL THEN
+    IF IsVar(name) THEN s.Fatal(name, " used as define and name"); RETURN NIL END;
+    s.PushString(NewString(name));  (*its first character is the delimiter*)
+    m := s.Install("nameless", s.DelimStr("thru body"))
+  END;
+  AddNewline(m);
+  RETURN m
+END CopyThru;
+
+(*input.c's getarg: one argument into f.buf at n; its length and 0X*)
+PROCEDURE (s: Scanner) GetArg(VAR f: Frame; n: LONGINT): LONGINT;
+  VAR c: Char; npar, k: LONGINT;
+BEGIN
+  k := 0; npar := 0;
+  LOOP
+    c := s.In();
+    IF c < 0 THEN s.Fatal("end of file in getarg", ""); RETURN 1 END;
+    IF (npar = 0) & ((c = ORD(",")) OR (c = ORD(")"))) THEN EXIT END;
+    IF c = ORD('"') THEN  (*copy quoted stuff intact*)
+      REPEAT
+        IF n + k + 1 < argBufLen THEN f.buf[n + k] := CHR(c) END; INC(k);
+        c := s.In()
+      UNTIL (c = ORD('"')) OR (c < 0);
+      IF c < 0 THEN s.Fatal("end of file in getarg", ""); RETURN 1 END
+    ELSIF c = ORD("(") THEN INC(npar)
+    ELSIF c = ORD(")") THEN DEC(npar)
+    END;
+    IF n + k + 1 < argBufLen THEN f.buf[n + k] := CHR(c) END; INC(k)
+  END;
+  IF n + k + 1 >= argBufLen THEN s.Fatal("arguments too long", ""); RETURN 1 END;
+  f.buf[n + k] := 0X;
+  s.Unput(c);
+  RETURN k + 1
+END GetArg;
+
+(*input.c's dodef: read m's arguments, and read its body next*)
+PROCEDURE (s: Scanner) DoDef(m: Macro);
+  VAR ap, argcnt, i: INTEGER; p: LONGINT;
+BEGIN
+  ap := s.argfp + 1;
+  IF ap >= maxFrames THEN s.Fatal("arguments too deep", ""); RETURN END;
+  IF s.frame[ap].buf = NIL THEN NEW(s.frame[ap].buf, argBufLen) END;
+  IF s.In() # ORD("(") THEN s.Fatal("disaster in dodef", ""); RETURN END;
+  argcnt := 0; p := 0;
+  LOOP
+    IF argcnt = maxArgs THEN s.Fatal("too many arguments", "") END;
+    IF s.fatal THEN RETURN END;
+    s.frame[ap].argStart[argcnt] := p; INC(argcnt);
+    INC(p, s.GetArg(s.frame[ap], p));
+    IF s.In() = ORD(")") THEN EXIT END
+  END;
+  (*the rest are empty: each points at a 0X*)
+  IF p >= argBufLen THEN p := argBufLen - 1 END;
+  s.frame[ap].buf[p] := 0X;
+  FOR i := argcnt TO maxArgs - 1 DO s.frame[ap].argStart[i] := p END;
+  s.argfp := ap;
+  s.Push(SMacro, m.body, 0)
+END DoDef;
+
+(*symtab.c's freedef*)
+PROCEDURE (s: Scanner) Undefine(name: ARRAY OF CHAR);
+  VAR m, q: Macro;
+BEGIN
+  m := s.macros; q := NIL;
+  WHILE (m # NIL) & (m.name^ # name) DO q := m; m := m.next END;
+  IF m # NIL THEN
+    IF q = NIL THEN s.macros := m.next ELSE q.next := m.next END
+  END
+END Undefine;
+
+(*A name defined is read: its body comes next, with arguments if a (
+  follows (picl.l's {A}{B}* rule)*)
+PROCEDURE (s: Scanner) Expand(m: Macro);
+  VAR c: Char;
+BEGIN
+  c := s.FlexInput(); s.Unput(c);
+  IF c = ORD("(") THEN s.DoDef(m) ELSE s.PushString(m.body) END
+END Expand;
+
+(* ---------- picl.l ---------- *)
+
+PROCEDURE IsA(c: Char): BOOLEAN;
+BEGIN
+  RETURN (c >= ORD("a")) & (c <= ORD("z")) OR (c >= ORD("A")) & (c <= ORD("Z")) OR (c = ORD("_"))
+END IsA;
+
+PROCEDURE IsD(c: Char): BOOLEAN;
+BEGIN RETURN (c >= ORD("0")) & (c <= ORD("9"))
+END IsD;
+
+PROCEDURE IsB(c: Char): BOOLEAN;
+BEGIN RETURN IsA(c) OR IsD(c)
+END IsB;
+
+PROCEDURE IsWS(c: Char): BOOLEAN;
+BEGIN RETURN (c = ORD(" ")) OR (c = 9)
+END IsWS;
+
+(*A token of kind k, its value v*)
+PROCEDURE (s: Scanner) Tok(k: INTEGER; v: ARRAY OF CHAR): Token;
+  VAR t: Token;
+BEGIN
+  NEW(t); t.kind := k; t.val := NewString(v); t.line := s.doc.line + 1; t.col := 1; t.pos := -1;
+  RETURN t
+END Tok;
+
+(*A token of kind k, its value the text accepted*)
+PROCEDURE (s: Scanner) TextTok(k: INTEGER): Token;
+  VAR t: Token;
+BEGIN
+  t := s.Tok(k, ""); t.val := Sub(s.tx^, 0, s.tlen);
+  RETURN t
+END TextTok;
+
+(*A token of kind k2 if c2 comes next, else of kind k1 (the operators)*)
+PROCEDURE (s: Scanner) Two(c2: CHAR; k2, k1: INTEGER): Token;
+BEGIN
+  IF s.Add() = ORD(c2) THEN s.Accept; s.Finish; RETURN s.TextTok(k2) END;
+  s.Finish; RETURN s.TextTok(k1)
+END Two;
+
+(*Read on while the text is the start of one of lits (strings, each
+  ending in a space), accepting the longest one met, as flex's DFA*)
+PROCEDURE (s: Scanner) Longest(lits: ARRAY OF CHAR);
+  VAR c: Char; i, j, n: LONGINT; longer: BOOLEAN;
+BEGIN
+  LOOP
+    longer := FALSE; i := 0;
+    WHILE lits[i] # 0X DO
+      j := i; WHILE lits[j] # " " DO INC(j) END;
+      n := 0; WHILE (n < s.tlen) & (i + n < j) & (lits[i + n] = s.tx[n]) DO INC(n) END;
+      IF n = s.tlen THEN
+        IF j - i = n THEN s.Accept ELSIF j - i > n THEN longer := TRUE END
+      END;
+      i := j + 1
+    END;
+    IF ~longer THEN EXIT END;
+    c := s.Add();
+    IF c < 0 THEN EXIT END
+  END
+END Longest;
+
+(*Read FWS+ "of" (with plus), or one FWS; whether it was there*)
+PROCEDURE (s: Scanner) Fws(plus: BOOLEAN): BOOLEAN;
+  VAR c: Char; n: INTEGER;
+BEGIN
+  n := 0;
+  LOOP
+    c := s.Add();
+    IF c = ORD("\") THEN
+      IF s.Add() # EOL THEN RETURN FALSE END
+    ELSIF ~IsWS(c) THEN EXIT
+    END;
+    INC(n);
+    IF ~plus THEN RETURN TRUE END
+  END;
+  RETURN (n > 0) & (c = ORD("o")) & (s.Add() = ORD("f"))
+END Fws;
+
+(*After a corner's name w, the rest of a corner: FWS+ "of"; or after
+  upper and lower, FWS "left" or "right" FWS+ "of". Its value, or "".*)
+PROCEDURE (s: Scanner) CornerOf(w: ARRAY OF CHAR; VAR v: ARRAY OF CHAR);
+  VAR i: INTEGER; c: Char; side: ARRAY 8 OF CHAR;
+BEGIN
+  COPY("", v);
+  IF (w = "upper") OR (w = "lower") THEN
+    IF ~s.Fws(FALSE) THEN RETURN END;
+    c := s.Add();
+    IF c = ORD("r") THEN side := "right" ELSIF c = ORD("l") THEN side := "left" ELSE RETURN END;
+    i := 1;
+    WHILE side[i] # 0X DO IF s.Add() # ORD(side[i]) THEN RETURN END; INC(i) END;
+    IF ~s.Fws(TRUE) THEN RETURN END;
+    IF w = "upper" THEN
+      IF side = "right" THEN COPY("NE", v) ELSE COPY("NW", v) END
+    ELSIF side = "right" THEN COPY("SE", v) ELSE COPY("SW", v)
+    END
+  ELSIF s.Fws(TRUE) THEN
+    IF (w = "top") OR (w = "north") THEN COPY("NORTH", v)
+    ELSIF (w = "bottom") OR (w = "south") THEN COPY("SOUTH", v)
+    ELSIF (w = "left") OR (w = "west") THEN COPY("WEST", v)
+    ELSIF (w = "right") OR (w = "east") THEN COPY("EAST", v)
+    ELSIF w = "center" THEN COPY("CENTER", v)
+    ELSIF w = "start" THEN COPY("START", v)
+    ELSE COPY("END", v)
+    END
+  END
+END CornerOf;
+
+PROCEDURE IsCorner(w: ARRAY OF CHAR): BOOLEAN;
+BEGIN
+  RETURN (w = "top") OR (w = "north") OR (w = "bottom") OR (w = "south") OR (w = "left")
+    OR (w = "west") OR (w = "right") OR (w = "east") OR (w = "center") OR (w = "start")
+    OR (w = "end") OR (w = "upper") OR (w = "lower")
+END IsCorner;
+
+(*picl.l's numbers, {D}+(th|nd|rd|st) and
+  ({D}+("."?){D}*|"."{D}+)((e|E)("+"|-)?{D}+)?i?, the first digit read,
+  after a "." when dot. TRUE for NTH.*)
+PROCEDURE (s: Scanner) Number(dot: BOOLEAN): BOOLEAN;
+  VAR c, c2: Char;
+BEGIN
+  s.Accept;
+  c := s.Add();
+  WHILE IsD(c) DO s.Accept; c := s.Add() END;
+  IF ~dot & ((c = ORD("t")) OR (c = ORD("n")) OR (c = ORD("r")) OR (c = ORD("s"))) THEN
+    c2 := s.Add();
+    IF (c = ORD("t")) & (c2 = ORD("h")) OR (c = ORD("n")) & (c2 = ORD("d"))
+        OR (c = ORD("r")) & (c2 = ORD("d")) OR (c = ORD("s")) & (c2 = ORD("t")) THEN
+      s.Accept; RETURN TRUE
+    END;
+    RETURN FALSE
+  END;
+  IF ~dot & (c = ORD(".")) THEN
+    s.Accept; c := s.Add();
+    WHILE IsD(c) DO s.Accept; c := s.Add() END
+  END;
+  IF (c = ORD("e")) OR (c = ORD("E")) THEN
+    c := s.Add();
+    IF (c = ORD("+")) OR (c = ORD("-")) THEN c := s.Add() END;
+    IF ~IsD(c) THEN RETURN FALSE END;
+    WHILE IsD(c) DO s.Accept; c := s.Add() END
+  END;
+  IF c = ORD("i") THEN s.Accept END;
+  RETURN FALSE
+END Number;
+
+(*The kind of keyword w, and its value; noKind if it is none*)
+PROCEDURE Keyword(w: ARRAY OF CHAR; VAR k: INTEGER; VAR v: ARRAY OF CHAR);
+BEGIN
+  COPY("", v); k := noKind;
+  IF w = "print" THEN k := PRINTSym ELSIF w = "box" THEN k := BOXSym
+  ELSIF w = "circle" THEN k := CIRCLESym ELSIF w = "arc" THEN k := ARCSym
+  ELSIF w = "ellipse" THEN k := ELLIPSESym ELSIF w = "arrow" THEN k := ARROWSym
+  ELSIF w = "spline" THEN k := SPLINESym ELSIF w = "line" THEN k := LINESym
+  ELSIF w = "move" THEN k := MOVESym ELSIF w = "reset" THEN k := RESETSym
+  ELSIF w = "sprintf" THEN k := SPRINTFSym ELSIF w = "same" THEN k := SAMESym
+  ELSIF w = "between" THEN k := BETWEENSym ELSIF w = "and" THEN k := ANDSym
+  ELSIF (w = "height") OR (w = "ht") THEN k := ATTRSym; COPY("HEIGHT", v)
+  ELSIF (w = "width") OR (w = "wid") THEN k := ATTRSym; COPY("WIDTH", v)
+  ELSIF (w = "radius") OR (w = "rad") THEN k := ATTRSym; COPY("RADIUS", v)
+  ELSIF (w = "diameter") OR (w = "diam") THEN k := ATTRSym; COPY("DIAMETER", v)
+  ELSIF w = "size" THEN k := ATTRSym; COPY("SIZE", v)
+  ELSIF w = "left" THEN k := DIRSym; COPY("LEFT", v)
+  ELSIF w = "right" THEN k := DIRSym; COPY("RIGHT", v)
+  ELSIF w = "up" THEN k := DIRSym; COPY("UP", v)
+  ELSIF w = "down" THEN k := DIRSym; COPY("DOWN", v)
+  ELSIF (w = "cw") OR (w = "clockwise") THEN k := ATTRSym; COPY("CW", v)
+  ELSIF w = "ccw" THEN k := ATTRSym; COPY("CCW", v)
+  ELSIF (w = "invis") OR (w = "invisible") OR (w = "noedge") THEN k := ATTRSym; COPY("INVIS", v)
+  ELSIF w = "fill" THEN k := FILLSym
+  ELSIF (w = "dot") OR (w = "dotted") THEN k := DOTSym
+  ELSIF (w = "dash") OR (w = "dashed") THEN k := DASHSym
+  ELSIF w = "chop" THEN k := CHOPSym
+  ELSIF w = "spread" THEN k := TEXTATTRSym; COPY("SPREAD", v)
+  ELSIF w = "ljust" THEN k := TEXTATTRSym; COPY("LJUST", v)
+  ELSIF w = "rjust" THEN k := TEXTATTRSym; COPY("RJUST", v)
+  ELSIF w = "above" THEN k := TEXTATTRSym; COPY("ABOVE", v)
+  ELSIF w = "below" THEN k := TEXTATTRSym; COPY("BELOW", v)
+  ELSIF w = "center" THEN k := TEXTATTRSym; COPY("CENTER", v)
+  ELSIF w = "from" THEN k := FROM_Sym ELSIF w = "to" THEN k := TO_Sym
+  ELSIF w = "at" THEN k := ATSym ELSIF w = "by" THEN k := BYSym
+  ELSIF w = "with" THEN k := WITHSym ELSIF w = "last" THEN k := LASTSym
+  ELSIF w = "log" THEN k := LOGSym ELSIF w = "exp" THEN k := EXPSym
+  ELSIF w = "sin" THEN k := SINSym ELSIF w = "cos" THEN k := COSSym
+  ELSIF w = "atan2" THEN k := ATAN2Sym ELSIF w = "sqrt" THEN k := SQRTSym
+  ELSIF w = "rand" THEN k := RANDSym ELSIF w = "max" THEN k := MAXSym
+  ELSIF w = "min" THEN k := MINSym ELSIF w = "int" THEN k := INTSym
+  ELSIF w = "Here" THEN k := HERESym ELSIF w = "for" THEN k := FORSym
+  ELSIF (w = "copy") OR (w = "include") THEN k := COPYSym
+  ELSIF w = "until" THEN k := UNTILSym
+  ELSIF w = "if" THEN k := IF_Sym
+  ELSIF w = "first" THEN k := NTHSym; COPY("1", v)
+  END
+END Keyword;
+
+(*The kind of a one-character token*)
+PROCEDURE Punct(c: Char): INTEGER;
+  VAR k: INTEGER;
+BEGIN
+  CASE c OF
+  | ORD("("): k := LPARENSym | ORD(")"): k := RPARENSym
+  | ORD("["): k := LBRACKSym | ORD(","): k := COMMASym
+  | ORD(":"): k := COLONSym | ORD("."): k := PERIODSym
+  | ORD("="): k := ASSIGNSym | ORD("+"): k := PLUSSym
+  | ORD("-"): k := MINUSSym | ORD("*"): k := STARSym
+  | ORD("/"): k := SLASHSym | ORD("%"): k := PERCENTSym
+  | ORD("^"): k := CARETSym | ORD("<"): k := LTSym
+  | ORD(">"): k := GTSym | ORD("!"): k := NOTSym
+  ELSE k := noKind
+  END;
+  RETURN k
+END Punct;
+
+(*picl.l's {A}{B}* and the rules that begin with a word: the word is
+  read, and c, the character after it*)
+PROCEDURE (s: Scanner) Word(bol: BOOLEAN; c: Char): Token;
+  VAR wlen, beg: LONGINT; w: String; k: INTEGER; v: ARRAY 16 OF CHAR; m: Macro; t: Token;
+BEGIN
+  wlen := s.tlen; IF c >= 0 THEN DEC(wlen) END;
+  w := Sub(s.tx^, 0, wlen); s.acc := wlen;
+  IF bol & (w^ = "Endfor") & (c = EOL) THEN
+    (*the end of a for loop's body, which the parser runs*)
+    s.Accept; s.Finish; s.Warn("Endfor outside a for loop", ""); RETURN NIL
+  ELSIF IsCorner(w^) & (IsWS(c) OR (c = ORD("\"))) THEN
+    DEC(s.tlen); s.Back(c);  (*CornerOf reads it again*)
+    s.CornerOf(w^, v);
+    IF v # "" THEN s.Accept; s.Finish; RETURN s.Tok(CORNERSym, v) END
+  ELSIF IsWS(c) & ((w^ = "define") OR (w^ = "thru") OR (w^ = "through") OR (w^ = "sh")
+      OR (w^ = "undef") OR (w^ = "undefine")) THEN
+    WHILE IsWS(c) DO s.Accept; c := s.Add() END;
+    IF w^ = "define" THEN s.Finish; s.state := Def; RETURN NIL
+    ELSIF (w^ = "thru") OR (w^ = "through") THEN s.Finish; s.state := Thru; RETURN s.TextTok(THRUSym)
+    ELSIF w^ = "sh" THEN
+      s.Finish; s.state := Sh;
+      s.shDelim := s.FlexInput(); IF s.shDelim = ORD("{") THEN s.shDelim := ORD("}") END;
+      RETURN NIL
+    ELSIF IsA(c) THEN  (*undef(ine)?{WS}+{A}{B}*)
+      beg := s.tlen - 1;
+      REPEAT s.Accept; c := s.Add() UNTIL ~IsB(c);
+      s.Finish; w := Sub(s.tx^, beg, s.tlen); s.Undefine(w^); RETURN NIL
+    END;
+    s.acc := wlen
+  END;
+  s.Finish;
+  Keyword(w^, k, v);
+  IF k # noKind THEN
+    IF k = IF_Sym THEN s.ifsw := TRUE END;
+    IF v = "" THEN RETURN s.TextTok(k) END;
+    RETURN s.Tok(k, v)
+  ELSIF (w^ = "of") OR (w^ = "the") OR (w^ = "way") OR (w^ = "solid") THEN RETURN NIL
+  ELSIF w^ = "then" THEN
+    IF ~s.ifsw THEN RETURN s.Tok(ATTRSym, "THEN") END;
+    t := s.Tok(THENSTRSym, ""); t.val := s.DelimStr("then part"); s.ifsw := FALSE;
+    RETURN t
+  ELSIF w^ = "do" THEN
+    t := s.Tok(DOSTRSym, ""); t.val := s.DelimStr("loop body"); RETURN t
+  ELSIF w^ = "else" THEN
+    t := s.Tok(ELSESTRSym, ""); t.val := s.DelimStr("else part"); RETURN t
+  END;
+  m := s.Find(w^);
+  IF m # NIL THEN s.Expand(m); RETURN NIL
+  ELSIF (w[0] >= "a") & (w[0] <= "z") THEN RETURN s.TextTok(VARNAMESym)
+  ELSE RETURN s.TextTok(PLACENAMESym)
+  END
+END Word;
+
+(*The text accepted, after a ".", as a token: a corner, .x, .y, .ht,
+  .wid, .rad, or the "." alone*)
+PROCEDURE (s: Scanner) DotWord(): Token;
+  VAR w: ARRAY 8 OF CHAR;
+BEGIN
+  COPY(s.tx^, w);
+  IF (w = ".e") OR (w = ".east") OR (w = ".r") OR (w = ".right") THEN RETURN s.Tok(CORNERSym, "EAST")
+  ELSIF (w = ".w") OR (w = ".west") OR (w = ".l") OR (w = ".left") THEN RETURN s.Tok(CORNERSym, "WEST")
+  ELSIF (w = ".n") OR (w = ".north") OR (w = ".t") OR (w = ".top") THEN RETURN s.Tok(CORNERSym, "NORTH")
+  ELSIF (w = ".s") OR (w = ".south") OR (w = ".b") OR (w = ".bot") OR (w = ".bottom") THEN
+    RETURN s.Tok(CORNERSym, "SOUTH")
+  ELSIF (w = ".c") OR (w = ".center") THEN RETURN s.Tok(CORNERSym, "CENTER")
+  ELSIF w = ".start" THEN RETURN s.Tok(CORNERSym, "START")
+  ELSIF w = ".end" THEN RETURN s.Tok(CORNERSym, "END")
+  ELSIF w = ".ne" THEN RETURN s.Tok(CORNERSym, "NE")
+  ELSIF w = ".se" THEN RETURN s.Tok(CORNERSym, "SE")
+  ELSIF w = ".nw" THEN RETURN s.Tok(CORNERSym, "NW")
+  ELSIF w = ".sw" THEN RETURN s.Tok(CORNERSym, "SW")
+  ELSIF w = ".x" THEN RETURN s.TextTok(DOTXSym)
+  ELSIF w = ".y" THEN RETURN s.TextTok(DOTYSym)
+  ELSIF (w = ".ht") OR (w = ".height") THEN RETURN s.TextTok(DOTHTSym)
+  ELSIF (w = ".wid") OR (w = ".width") THEN RETURN s.TextTok(DOTWIDSym)
+  ELSIF (w = ".rad") OR (w = ".radius") THEN RETURN s.TextTok(DOTRADSym)
+  ELSE RETURN s.TextTok(PERIODSym)
+  END
+END DotWord;
+
+(*picl.l in start condition A: a token, or NIL for text it skips*)
+PROCEDURE (s: Scanner) ScanA(): Token;
+  VAR c: Char; bol: BOOLEAN; i: LONGINT;
+BEGIN
+  bol := s.bol; s.tlen := 0; s.acc := 0;
+  c := s.Add();
+  IF c < 0 THEN RETURN NIL END;
+  s.Accept;
+  IF bol & ((c = ORD(".")) OR (c = ORD("'"))) THEN
+    (*^['.].*, and before it ^"."{WS}*"PS".* and ^"."{WS}*"PE".* *)
+    REPEAT s.Accept; c := s.Add() UNTIL (c = EOL) OR (c < 0);
+    s.Finish;
+    i := 1; WHILE (s.tx[0] = ".") & ((s.tx[i] = " ") OR (s.tx[i] = 9X)) DO INC(i) END;
+    IF (s.tx[0] = ".") & (s.tx[i] = "P") & (s.tx[i + 1] = "S") THEN
+      s.Warn(".PS found inside .PS/.PE", ""); RETURN NIL
+    ELSIF (s.tx[0] = ".") & (s.tx[i] = "P") & (s.tx[i + 1] = "E") THEN
+      s.ended := TRUE; RETURN s.TextTok(EOFSym)
+    END;
+    RETURN s.TextTok(TROFFSym)
+  ELSIF IsA(c) THEN
+    REPEAT c := s.Add() UNTIL ~IsB(c);
+    RETURN s.Word(bol, c)
+  ELSIF IsD(c) THEN
+    IF s.Number(FALSE) THEN s.Finish; RETURN s.TextTok(NTHSym) END;
+    s.Finish; RETURN s.TextTok(NUMBERSym)
+  ELSIF c = ORD(".") THEN
+    IF IsD(s.Add()) THEN
+      IF s.Number(TRUE) THEN END;
+      s.Finish; RETURN s.TextTok(NUMBERSym)
+    END;
+    s.Longest(".e .east .r .right .w .west .l .left .n .north .t .top .s .south .b .bot .bottom .c .center .start .end .ne .se .nw .sw .x .y .ht .height .wid .width .rad .radius ");
+    s.Finish; RETURN s.DotWord()
+  ELSIF IsWS(c) THEN s.Finish; RETURN NIL
+  ELSIF (c = EOL) OR (c = ORD(";")) THEN s.Finish; RETURN s.TextTok(STSym)
+  ELSIF c = ORD("}") THEN s.Finish; s.state := Xsc; RETURN s.TextTok(STSym)
+  ELSIF c = ORD("]") THEN s.Finish; s.state := Br; RETURN s.TextTok(STSym)
+  ELSIF c = ORD("\") THEN
+    IF s.Add() = EOL THEN s.Accept; s.Finish; RETURN NIL END;
+    s.Finish; RETURN s.TextTok(noKind)
+  ELSIF c = ORD("{") THEN  (*"{", blanks, a comment, newlines*)
+    c := s.Add();
+    WHILE IsWS(c) DO c := s.Add() END;
+    IF c = ORD("#") THEN REPEAT c := s.Add() UNTIL (c = EOL) OR (c < 0) END;
+    WHILE c = EOL DO s.Accept; c := s.Add() END;
+    s.Finish; RETURN s.Tok(LBRACESym, "{")
+  ELSIF c = ORD('"') THEN s.Finish; s.state := Str; s.clen := 0; RETURN NIL
+  ELSIF c = ORD("#") THEN
+    REPEAT s.Accept; c := s.Add() UNTIL (c = EOL) OR (c < 0);
+    s.Finish; RETURN NIL
+  ELSIF c = ORD("[") THEN RETURN s.Two("]", BLOCKSym, LBRACKSym)
+  ELSIF c = ORD("<") THEN
+    c := s.Add();
+    IF c = ORD("-") THEN
+      s.Accept;
+      IF s.Add() = ORD(">") THEN s.Accept; s.Finish; RETURN s.Tok(HEADSym, "HEAD12") END;
+      s.Finish; RETURN s.Tok(HEADSym, "HEAD1")
+    ELSIF c = ORD("=") THEN s.Accept; s.Finish; RETURN s.TextTok(LESym)
+    END;
+    s.Finish; RETURN s.TextTok(LTSym)
+  ELSIF c = ORD("-") THEN
+    IF s.Add() = ORD(">") THEN s.Accept; s.Finish; RETURN s.Tok(HEADSym, "HEAD2") END;
+    s.Finish; RETURN s.TextTok(MINUSSym)
+  ELSIF c = ORD(">") THEN RETURN s.Two("=", GESym, GTSym)
+  ELSIF c = ORD("=") THEN RETURN s.Two("=", EQSym, ASSIGNSym)
+  ELSIF c = ORD("!") THEN RETURN s.Two("=", NEQSym, NOTSym)
+  ELSIF c = ORD("&") THEN RETURN s.Two("&", ANDANDSym, noKind)
+  ELSIF c = ORD("|") THEN RETURN s.Two("|", ORORSym, noKind)
+  END;
+  s.Finish;
+  IF c >= 128 THEN  (*a negative token in pic, so the input's end to yacc*)
+    s.ended := TRUE; RETURN s.TextTok(EOFSym)
+  END;
+  RETURN s.TextTok(Punct(c))
+END ScanA;
+
+(*picl.l's CADD*)
+PROCEDURE (s: Scanner) CAdd(c: Char);
+BEGIN
+  s.cbuf[s.clen] := CHR(c); INC(s.clen);
+  IF s.clen >= cbufLen - 1 THEN s.cbuf[s.clen] := 0X; s.Warn("string too long", ""); s.state := A END
+END CAdd;
+
+(*picl.l in start condition str: a string's text*)
+PROCEDURE (s: Scanner) ScanStr(): Token;
+  VAR c: Char;
+BEGIN
+  s.tlen := 0; s.acc := 0;
+  c := s.Add();
+  IF c < 0 THEN RETURN NIL END;
+  s.Accept;
+  IF c = ORD('"') THEN
+    s.Finish; s.cbuf[s.clen] := 0X; s.state := A; RETURN s.Tok(TEXTSym, s.cbuf)
+  ELSIF c = EOL THEN
+    s.Finish; s.cbuf[s.clen] := 0X; s.Warn("missing quote in string ", s.cbuf); s.state := A;
+    RETURN s.TextTok(STSym)
+  ELSIF c = ORD("\") THEN
+    c := s.Add();
+    IF (c = ORD('"')) OR (c = ORD("t")) OR (c = ORD("\")) THEN
+      s.Accept; s.Finish;
+      IF c = ORD("t") THEN c := 9 END;
+      IF s.clen < LEN(s.cbuf) - 1 THEN s.cbuf[s.clen] := CHR(c); INC(s.clen) END;
+      RETURN NIL
+    END;
+    s.Finish; s.CAdd(ORD("\")); RETURN NIL
+  END;
+  s.Finish; s.CAdd(c); RETURN NIL
+END ScanStr;
+
+(*picl.l in start condition def: the name after define*)
+PROCEDURE (s: Scanner) ScanDef(): Token;
+  VAR c: Char; w: String;
+BEGIN
+  s.tlen := 0; s.acc := 0;
+  c := s.Add();
+  IF c < 0 THEN RETURN NIL END;
+  s.Accept;
+  IF IsA(c) THEN
+    c := s.Add(); WHILE IsB(c) DO s.Accept; c := s.Add() END;
+    s.Finish; w := Sub(s.tx^, 0, s.tlen); s.Definition(w^); s.state := A
+  ELSE s.Finish  (*flex echoes it*)
+  END;
+  RETURN NIL
+END ScanDef;
+
+(*picl.l in start condition thru: the macro or body after thru*)
+PROCEDURE (s: Scanner) ScanThru(): Token;
+  VAR c: Char; m: Macro; w: String;
+BEGIN
+  s.tlen := 0; s.acc := 0;
+  c := s.Add();
+  IF c < 0 THEN RETURN NIL END;
+  s.Accept;
+  IF IsA(c) THEN c := s.Add(); WHILE IsB(c) DO s.Accept; c := s.Add() END END;
+  s.Finish;
+  IF s.tx[0] = 0AX THEN RETURN NIL END;  (*flex echoes it*)
+  w := Sub(s.tx^, 0, s.tlen); m := s.CopyThru(w^); s.state := A;
+  IF m = NIL THEN RETURN NIL END;
+  RETURN s.Tok(DEFNAMESym, m.name^)
+END ScanThru;
+
+(*picl.l in start condition sh: the command, up to its delimiter, its
+  macros expanded; the command is not run*)
+PROCEDURE (s: Scanner) ScanSh(): Token;
+  VAR c: Char; m: Macro;
+BEGIN
+  s.tlen := 0; s.acc := 0;
+  c := s.Add();
+  IF c < 0 THEN RETURN NIL END;
+  s.Accept;
+  IF IsA(c) THEN
+    c := s.Add(); WHILE IsB(c) DO s.Accept; c := s.Add() END;
+    s.Finish;
+    IF ORD(s.tx[0]) = s.shDelim THEN s.state := A
+    ELSE m := s.Find(s.tx^); IF m # NIL THEN s.Expand(m) END
+    END
+  ELSE
+    s.Finish; IF c = s.shDelim THEN s.state := A END
+  END;
+  RETURN NIL
+END ScanSh;
+
+(*The next token of the picture; EOF at its end*)
+PROCEDURE (s: Scanner) NextToken(): Token;
+  VAR t: Token;
+BEGIN
+  LOOP
+    IF s.fatal OR s.nul OR s.ended THEN RETURN s.Tok(EOFSym, "") END;
+    CASE s.state OF
+    | Xsc: s.state := A; RETURN s.Tok(RBRACESym, "}")
+    | Br: s.state := A; RETURN s.Tok(RBRACKSym, "]")
+    | A: t := s.ScanA()
+    | Str: t := s.ScanStr()
+    | Def: t := s.ScanDef()
+    | Thru: t := s.ScanThru()
+    | Sh: t := s.ScanSh()
+    END;
+    IF s.fatal THEN t := NIL END;
+    IF t # NIL THEN RETURN t END
+  END
+END NextToken;
+
+PROCEDURE (s: Scanner) Scan*(): Token;
+BEGIN
+  IF s.tokens.next = NIL THEN s.tokens := s.NextToken() ELSE s.tokens := s.tokens.next END;
+  s.pt := s.tokens;
+  RETURN s.tokens
+END Scan;
+
+PROCEDURE (s: Scanner) Peek*(): Token;
+BEGIN
+  IF s.pt.next = NIL THEN s.pt.next := s.NextToken() END;
+  s.pt := s.pt.next;
+  RETURN s.pt
+END Peek;
+
+PROCEDURE (s: Scanner) ResetPeek*;
+BEGIN s.pt := s.tokens
+END ResetPeek;
+
+(*main.c's getdata: read the document's lines up to the next .PS line,
+  and TRUE; or FALSE at its end. A .PS <file line reads that file's
+  lines, and on, at its end, the document's.*)
+PROCEDURE (s: Scanner) NextPicture*(): BOOLEAN;
+  VAR c: Char; line, new: String; n, i, p: LONGINT; d: Doc; b: Buffer; name: ARRAY 256 OF CHAR;
+BEGIN
+  NEW(line, 256);
+  LOOP
+    IF s.fatal THEN RETURN FALSE END;
+    c := s.doc.b.Read();
+    IF c = EOF THEN
+      IF s.doc.up = NIL THEN RETURN FALSE END;
+      s.doc := s.doc.up
+    ELSE
+      n := 0;
+      LOOP
+        IF n + 8 > LEN(line^) THEN
+          NEW(new, 2 * LEN(line^)); FOR i := 0 TO n - 1 DO new[i] := line[i] END; line := new
+        END;
+        line[n] := CHR(c); INC(n);
+        IF c = EOL THEN EXIT END;
+        c := s.doc.b.Read();
+        IF c = EOF THEN EXIT END
+      END;
+      FOR i := n TO LEN(line^) - 1 DO line[i] := 0X END;
+      INC(s.doc.line);
+      IF (line[0] = ".") & (line[1] = "l") & (line[2] = "f") THEN  (*the .lf lines are pic's output*)
+      ELSIF line[0] = "." THEN
+        p := 1; WHILE (line[p] = " ") OR (line[p] = 9X) DO INC(p) END;
+        IF (line[p] = "P") & (line[p + 1] = "S") THEN
+          p := 3; WHILE line[p] = " " DO INC(p) END;
+          IF line[p] = "<" THEN
+            INC(p); WHILE (line[p] # 0X) & (line[p] <= " ") DO INC(p) END;
+            i := 0;
+            WHILE (line[p] > " ") & (i < LEN(name) - 1) DO name[i] := line[p]; INC(i); INC(p) END;
+            name[i] := 0X;
+            b := OpenFile(name);
+            IF b = NIL THEN s.Fatal("can't open ", name); RETURN FALSE END;
+            NEW(d); d.b := b; d.line := 0; d.up := s.doc; s.doc := d
+          ELSE
+            s.ended := FALSE; s.nul := FALSE; s.synerr := FALSE; NEW(s.tokens); s.pt := s.tokens;
+            RETURN TRUE
+          END
+        END
+      END
+    END
+  END
+END NextPicture;
+
+(*A scanner for the troff document in b*)
+PROCEDURE NewScanner*(b: Buffer): Scanner;
+  VAR s: Scanner;
+BEGIN
+  NEW(s); s.buffer := b; s.errors := NewErrors();
+  NEW(s.tokens); s.pt := s.tokens;
+  NEW(s.doc); s.doc.b := b; s.doc.line := 0; s.doc.up := NIL;
+  s.fatal := FALSE; s.anyerr := 0; s.synerr := FALSE; s.ended := TRUE; s.nul := FALSE;
+  s.nsrc := 0; s.src[0].kind := SFile; s.argfp := 0; s.nfb := 0;
+  s.bol := TRUE; s.state := A; s.ifsw := FALSE; s.shDelim := 0; s.macros := NIL; s.clen := 0;
+  NEW(s.tx, 256); s.tlen := 0; s.acc := 0;
+  s.PushString(NewString("/4242/")); s.Definition("pid");  (*main.c's, with piclexdump's getpid*)
+  RETURN s
+END NewScanner;
+%INIT
+  vars[0] := "scale"; vars[1] := "lineht"; vars[2] := "linewid"; vars[3] := "moveht";
+  vars[4] := "movewid"; vars[5] := "dashwid"; vars[6] := "boxht"; vars[7] := "boxwid";
+  vars[8] := "circlerad"; vars[9] := "arcrad"; vars[10] := "ellipseht"; vars[11] := "ellipsewid";
+  vars[12] := "arrowht"; vars[13] := "arrowwid"; vars[14] := "arrowhead"; vars[15] := "textht";
+  vars[16] := "textwid"; vars[17] := "maxpsht"; vars[18] := "maxpswid"; vars[19] := "fillval";

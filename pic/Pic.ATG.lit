@@ -1,0 +1,481 @@
+COMPILER Pic
+(* pic's grammar (Heirloom pic/picy.y) as LL(1), on token names. Each
+   action prints the label of the picy.y rule bison would reduce there.
+   Places, expressions and positions share their starts; the
+   productions that parse them return what they found in k. *)
+IMPORT Out;
+  CONST PLACE = 0; EXPR = 1; POS = 2;
+
+  PROCEDURE P(s: ARRAY OF CHAR);
+  BEGIN Out.String(s); Out.Ln
+  END P;
+
+  PROCEDURE PS(s: ARRAY OF CHAR; plus: BOOLEAN; a, b: INTEGER);
+  BEGIN
+    Out.String(s); IF plus THEN Out.Int(a, 0) ELSE Out.Int(b, 0) END; Out.Ln
+  END PS;
+
+  PROCEDURE NextIs(a, b: ARRAY OF CHAR): BOOLEAN;
+    VAR x: PicS.Token;
+  BEGIN
+    scanner.ResetPeek; x := scanner.Peek();
+    RETURN (la.val^ = a) & (x.val^ = b)
+  END NextIs;
+
+  (* the relational operators are %nonassoc: a second one is an error *)
+  PROCEDURE NoRel;
+    VAR v: ARRAY 8 OF CHAR;
+  BEGIN
+    COPY(la.val^, v);
+    IF (v = "GT") OR (v = "LT") OR (v = "LE") OR (v = "GE")
+       OR (v = "EQ") OR (v = "NEQ") THEN SemErr("nonassociative")
+    END
+  END NoRel;
+CHARACTERS
+  letter = 'A' .. 'Z' + '0' .. '9'.
+TOKENS
+  ident = letter { letter }.
+IGNORE '\t' + '\r' + '\n'
+PRODUCTIONS
+  Pic = [ PicList ].
+  PicList = Picture { Picture }.
+
+  Picture                    (. VAR k: INTEGER; .)
+  = Prim "ST"                (. P("picture.1") .)
+  | "LBRACE"                 (. P("leftbrace.1") .)
+    PicList "RBRACE"         (. P("picture.2") .)
+  | "PLACENAME" "COLON" LabelRest
+  | Asgn "ST"                (. P("picture.6") .)
+  | "DIR"                    (. P("picture.7") .)
+  | "PRINT"
+    ( Text "ST"              (. P("picture.10") .)
+    | PosStart<k> "ST"       (. IF k = EXPR THEN P("picture.8") ELSE P("picture.9") END .)
+    )
+  | "RESET" VarList "ST"     (. P("picture.11") .)
+  | Copy | For | If | "ST".
+
+  (* after PLACENAME ':' *)
+  LabelRest                  (. VAR k: INTEGER; .)
+  = "ST" ( Picture           (. P("picture.4") .)
+         |                   (. P("picture.3") .)
+         )
+  | IF (NextIs("PLACENAME", "COLON")) Picture (. P("picture.3") .)
+  | IF (NextIs("VARNAME", "ASSIGN")) Asgn
+    ( "ST"                   (. P("picture.6"); P("picture.3") .)
+    |                        (. k := EXPR .)
+      PosAfterSum<k>         (. IF k = EXPR THEN SemErr("position expected") END .)
+      "ST"                   (. P("picture.5") .)
+    )
+  | PosStart<k>              (. IF k = EXPR THEN SemErr("position expected") END .)
+    "ST"                     (. P("picture.5") .)
+  | Picture                  (. P("picture.3") .).
+
+  VarList =
+    ( "VARNAME"              (. P("varlist.2") .)
+    | )
+    { "VARNAME"              (. P("varlist.3") .)
+    | "COMMA" "VARNAME"      (. P("varlist.4") .)
+    }.
+  Asgn = "VARNAME" "ASSIGN" Expr (. P("asgn.1") .).
+  Copy = "COPY" CopyAttr { CopyAttr } (. P("copy.1") .).
+  CopyAttr
+  = Text                     (. P("copyattr.1") .)
+  | "THRU" "DEFNAME"         (. P("copyattr.2") .)
+  | "UNTIL" Text             (. P("copyattr.3") .).
+
+  (* The action runs before DOSTR is taken, so before the token after
+     it is read, as bison's default reduction does: forloop pushes the
+     body back into the input. *)
+  For                        (. VAR f: INTEGER; .)
+  = "FOR" "VARNAME"          (. P("name.1") .)
+    ( "FROM"                 (. f := 1 .)
+    | "ASSIGN"               (. f := 3 .)
+    ) Expr "TO" Expr
+    ( "BY" Optop Expr        (. PS("for.", TRUE, f, 0) .)
+      "DOSTR"
+    |                        (. PS("for.", TRUE, f + 1, 0) .)
+      "DOSTR"
+    ).
+  Optop
+  = "PLUS" (. P("optop.1") .) | "MINUS" (. P("optop.2") .)
+  | "STAR" (. P("optop.3") .) | "SLASH" (. P("optop.4") .)
+  | (. P("optop.5") .).
+  If = "IF" IfExpr "THENSTR"
+    ( (. P("if.1") .) "ELSESTR"
+    |                        (. P("if.2") .)
+    ).
+  IfExpr
+  = Expr
+  | Text ( "EQ" Text         (. P("if_expr.2") .)
+         | "NEQ" Text        (. P("if_expr.3") .)
+         ).
+
+  Prim
+  = "BOX" AttrList           (. P("prim.1") .)
+  | "CIRCLE" AttrList        (. P("prim.2") .)
+  | "ELLIPSE" AttrList       (. P("prim.3") .)
+  | "ARC" AttrList           (. P("prim.4") .)
+  | "LINE" AttrList          (. P("prim.5") .)
+  | "ARROW" AttrList         (. P("prim.6") .)
+  | "SPLINE" AttrList        (. P("prim.7") .)
+  | "MOVE" AttrList          (. P("prim.8") .)
+  | TextList AttrList        (. P("prim.9") .)
+  | "TROFF"                  (. P("prim.10") .)
+  | "LBRACK"                 (. P("lbracket.1") .)
+    PicList "RBRACK"         (. P("prim.11.1") .)
+    AttrList                 (. P("prim.11") .).
+
+  AttrList = { Attr }.
+  Attr                       (. VAR k: INTEGER; .)
+  = "ATTR" ( Expr            (. P("attr.1") .)
+           |                 (. P("attr.2") .) )
+  | "DIR" ( Expr             (. P("attr.4") .)
+          |                  (. P("attr.5") .) )
+  | "FROM" Pos               (. P("attr.6") .)
+  | "TO" Pos                 (. P("attr.7") .)
+  | "AT" Pos                 (. P("attr.8") .)
+  | "BY" Pos                 (. P("attr.9") .)
+  | "WITH"
+    ( "CORNER"
+      ( CornerRest OptDot<k> PosFromPrim<k>
+                             (. IF k = EXPR THEN SemErr("position expected") END;
+                                P("attr.13") .)
+      |                      (. P("attr.10") .)
+      )
+    | "PERIOD" "PLACENAME"
+      ( "CORNER"             (. P("attr.12") .)
+      |                      (. P("attr.11") .) )
+    | Pos                    (. P("attr.13") .)
+    )
+  | "SAME"                   (. P("attr.14") .)
+  | "TEXTATTR"               (. P("attr.15") .)
+  | "HEAD"                   (. P("attr.16") .)
+  | "DOT" ( Expr             (. P("attr.17") .)
+          |                  (. P("attr.18") .) )
+  | "DASH" ( Expr            (. P("attr.19") .)
+           |                 (. P("attr.20") .) )
+  | "CHOP"
+    ( "PLACENAME"
+      ( ( "CORNER"           (. P("place.2") .)
+          DotSfx
+        | "PERIOD"
+          ( "PLACENAME"      (. P("blockname.3") .)
+            [ "CORNER"       (. P("place.12") .) ]
+            DotSfx
+          | "VARNAME"        (. P("expr.17") .)
+          )
+        |                    (. P("place.1") .)
+          DotSfx
+        ) FullTail           (. P("attr.21") .)
+      |                      (. P("attr.23") .)
+      )
+    | Expr                   (. P("attr.21") .)
+    |                        (. P("attr.22") .)
+    )
+  | "FILL" ( Expr            (. P("attr.24") .)
+           |                 (. P("attr.25") .) )
+  | "NOEDGE"                 (. P("attr.26") .)
+  | TextList
+  | Expr                     (. P("attr.3") .).
+
+  TextList = TextAttr { TextAttr }.
+  TextAttr = Text
+    ( "TEXTATTR"             (. P("textattr.2") .)
+    |                        (. P("textattr.1") .)
+    )
+    { "TEXTATTR"             (. P("textattr.3") .) }.
+  Text
+  = "TEXT"
+  | "SPRINTF" "LPAREN" Text
+    ( "RPAREN"               (. P("text.2") .)
+    | "COMMA" ExprList "RPAREN" (. P("text.3") .)
+    ).
+  ExprList = Expr            (. P("exprlist.1") .)
+    { "COMMA" Expr           (. P("exprlist.2") .) }.
+
+  (* ---------- positions ---------- *)
+
+  (* a position *)
+  Pos                        (. VAR k: INTEGER; .)
+  = PosStart<k>              (. IF k = EXPR THEN SemErr("position expected") END .).
+
+  (* where a position may start: a place, a position or an
+     expression, in k *)
+  PosStart<VAR k: INTEGER>
+  = PlaceOrExpr<k> PosFromPrim<k>
+  | "LPAREN" PosParen<TRUE, k>
+  | SumE                     (. k := EXPR .)
+    PosAfterSum<k>.
+
+  (* after a place, or the primary of an expression, at the start *)
+  PosFromPrim<VAR k: INTEGER>
+  = IF (k = EXPR) PowTail TermTail SumTail PosAfterSum<k>
+  | PosSuffix<k>.
+
+  (* after '(' where a position may start; full: an expression goes on
+     past +, to the operators a position's first expression may have *)
+  PosParen<full: BOOLEAN; VAR k: INTEGER> (. VAR k2: INTEGER; .)
+  = PosStart<k2>
+    ( (. IF k2 # PLACE THEN SemErr("place expected") END .)
+      "COMMA" PlaceOnly "RPAREN" (. P("position.10"); k := POS .)
+      PosSuffix<k>
+    | "RPAREN"
+      ( IF (k2 = EXPR)       (. P("expr.11"); k := EXPR .)
+        PowTail TermTail SumTail
+        ( IF (full) PosAfterSum<k>
+        | )
+      |                      (. P("position.2"); k := POS .)
+        PosSuffix<k>
+      )
+    ).
+
+  (* after an expression at the start, as far as +: LT may begin
+     expr < position, position > *)
+  PosAfterSum<VAR k: INTEGER> (. VAR k2: INTEGER; .)
+  = "LT" SumStart<k2> LtRest<k2, k>
+  | ( "GT" SumE              (. NoRel; P("expr.20") .)
+    | "LE" SumE              (. NoRel; P("expr.22") .)
+    | "GE" SumE              (. NoRel; P("expr.23") .)
+    | "EQ" SumE              (. NoRel; P("expr.24") .)
+    | "NEQ" SumE             (. NoRel; P("expr.25") .)
+    ) AndTail OrTail PosEnd<k>
+  | AndTail OrTail PosEnd<k>.
+
+  (* after expr < : a position, or an expression as far as + *)
+  SumStart<VAR k: INTEGER>
+  = PlaceOrExpr<k>
+    ( IF (k = EXPR) PowTail TermTail SumTail
+    | PosSuffix<k>
+    )
+  | "LPAREN" PosParen<FALSE, k>
+  | SumE                     (. k := EXPR .).
+
+  LtRest<k2: INTEGER; VAR k: INTEGER>
+  = IF (k2 # EXPR) "COMMA" Pos "GT" (. P("position.11"); k := POS .)
+    PosSuffix<k>
+  | "COMMA" Expr             (. P("position.3") .)
+    "COMMA" Pos "GT"         (. P("position.11"); k := POS .)
+    PosSuffix<k>
+  | IF ((k2 = EXPR) & (la.val^ = "BETWEEN")) "BETWEEN" Pos "AND" Pos (. P("position.12") .)
+    "COMMA" Pos "GT"         (. P("position.11"); k := POS .)
+    PosSuffix<k>
+  | IF (k2 = EXPR)           (. NoRel; P("expr.21") .)
+    AndTail OrTail PosEnd<k>.
+
+  PosEnd<VAR k: INTEGER>
+  = [ "COMMA" Expr           (. P("position.3"); k := POS .)
+    | "BETWEEN" Pos "AND" Pos (. P("position.12"); k := POS .)
+    ].
+
+  PosSuffix<VAR k: INTEGER>
+  = { ( "PLUS" SuffixItem<TRUE>
+      | "MINUS" SuffixItem<FALSE>
+      )                      (. k := POS .)
+    }.
+  SuffixItem<plus: BOOLEAN>  (. VAR k: INTEGER; .)
+  = "LPAREN" Expr
+    ( "COMMA" Expr "RPAREN"  (. PS("position.", plus, 6, 7) .)
+    | "RPAREN"               (. P("expr.11") .)
+      FullTail "COMMA" Expr  (. PS("position.", plus, 4, 5) .)
+    )
+  | PlaceOrExpr<k>
+    ( IF (k = PLACE)         (. PS("position.", plus, 8, 9) .)
+    | FullTail "COMMA" Expr  (. PS("position.", plus, 4, 5) .)
+    )
+  | Expr "COMMA" Expr        (. PS("position.", plus, 4, 5) .).
+
+  (* ---------- places ---------- *)
+
+  (* a place, or an expression begun by one: k says which *)
+  PlaceOrExpr<VAR k: INTEGER>
+  = "PLACENAME"
+    ( "CORNER"               (. P("place.2") .)
+      OptDot<k>
+    | "PERIOD"
+      ( "PLACENAME"          (. P("blockname.3") .)
+        [ "CORNER"           (. P("place.12") .) ]
+        OptDot<k>
+      | "VARNAME"            (. P("expr.17"); k := EXPR .)
+      )
+    |                        (. P("place.1") .)
+      OptDot<k>
+    )
+  | "CORNER" CornerRest OptDot<k>
+  | "HERE"                   (. P("place.4") .)
+    OptDot<k>
+  | Last AfterLast<k>
+  | "NTH" NthRest<k>.
+
+  AfterLast<VAR k: INTEGER>
+  = "BLOCK"
+    ( "PERIOD"
+      ( "PLACENAME"          (. P("blockname.1") .)
+        [ "CORNER"           (. P("place.12") .) ]
+        OptDot<k>
+      | "VARNAME"            (. P("expr.18"); k := EXPR .)
+      )
+    | ( "CORNER"             (. P("place.6") .)
+      |                      (. P("place.5") .)
+      ) OptDot<k>
+    )
+  | Type ( "CORNER"          (. P("place.6") .)
+         |                   (. P("place.5") .)
+         ) OptDot<k>.
+
+  NthRest<VAR k: INTEGER>
+  = "LAST"                   (. P("last.2") .)
+    { "LAST"                 (. P("last.1") .) }
+    AfterLast<k>
+  | "BLOCK"
+    ( "PERIOD"
+      ( "PLACENAME"          (. P("blockname.2") .)
+        [ "CORNER"           (. P("place.12") .) ]
+        OptDot<k>
+      | "VARNAME"            (. P("expr.19"); k := EXPR .)
+      )
+    | ( "CORNER"             (. P("place.9") .)
+      |                      (. P("place.8") .)
+      ) OptDot<k>
+    )
+  | Type ( "CORNER"          (. P("place.9") .)
+         |                   (. P("place.8") .)
+         ) OptDot<k>.
+
+  (* after CORNER *)
+  CornerRest
+  = "PLACENAME"
+    ( "PERIOD" "PLACENAME"   (. P("blockname.3"); P("place.13") .)
+    |                        (. P("place.3") .)
+    )
+  | Last
+    ( "BLOCK"
+      ( "PERIOD" "PLACENAME" (. P("blockname.1"); P("place.13") .)
+      |                      (. P("place.7") .)
+      )
+    | Type                   (. P("place.7") .)
+    )
+  | "NTH"
+    ( "LAST"                 (. P("last.2") .)
+      { "LAST"               (. P("last.1") .) }
+      ( "BLOCK"
+        ( "PERIOD" "PLACENAME" (. P("blockname.1"); P("place.13") .)
+        |                    (. P("place.7") .)
+        )
+      | Type                 (. P("place.7") .)
+      )
+    | "BLOCK"
+      ( "PERIOD" "PLACENAME" (. P("blockname.2"); P("place.13") .)
+      |                      (. P("place.10") .)
+      )
+    | Type                   (. P("place.10") .)
+    ).
+
+  (* a place, with no expression after it: (place, place) *)
+  PlaceOnly
+  = "PLACENAME"
+    ( "CORNER"               (. P("place.2") .)
+    | "PERIOD" "PLACENAME"   (. P("blockname.3") .)
+      [ "CORNER"             (. P("place.12") .) ]
+    |                        (. P("place.1") .)
+    )
+  | "CORNER" CornerRest
+  | "HERE"                   (. P("place.4") .)
+  | Last
+    ( "BLOCK"
+      ( "PERIOD" "PLACENAME" (. P("blockname.1") .)
+        [ "CORNER"           (. P("place.12") .) ]
+      | "CORNER"             (. P("place.6") .)
+      |                      (. P("place.5") .)
+      )
+    | Type ( "CORNER"        (. P("place.6") .)
+           |                 (. P("place.5") .) )
+    )
+  | "NTH"
+    ( "LAST"                 (. P("last.2") .)
+      { "LAST"               (. P("last.1") .) }
+      ( "BLOCK"
+        ( "PERIOD" "PLACENAME" (. P("blockname.1") .)
+          [ "CORNER"         (. P("place.12") .) ]
+        | "CORNER"           (. P("place.6") .)
+        |                    (. P("place.5") .)
+        )
+      | Type ( "CORNER"      (. P("place.6") .)
+             |               (. P("place.5") .) )
+      )
+    | "BLOCK"
+      ( "PERIOD" "PLACENAME" (. P("blockname.2") .)
+        [ "CORNER"           (. P("place.12") .) ]
+      | "CORNER"             (. P("place.9") .)
+      |                      (. P("place.8") .)
+      )
+    | Type ( "CORNER"        (. P("place.9") .)
+           |                 (. P("place.8") .) )
+    ).
+
+  Last = "LAST"              (. P("last.3") .)
+    { "LAST"                 (. P("last.1") .) }.
+  Type = "BOX" | "CIRCLE" | "ELLIPSE" | "ARC" | "LINE" | "ARROW" | "SPLINE".
+
+  OptDot<VAR k: INTEGER>
+  = DotSfx                   (. k := EXPR .)
+  |                          (. k := PLACE .).
+  DotSfx
+  = "DOTX" (. P("expr.12") .) | "DOTY" (. P("expr.13") .)
+  | "DOTHT" (. P("expr.14") .) | "DOTWID" (. P("expr.15") .)
+  | "DOTRAD" (. P("expr.16") .).
+
+  (* ---------- expressions ---------- *)
+
+  Expr = AndE OrTail.
+  AndE = RelE AndTail.
+  RelE = SumE RelTail.
+  SumE = TermE SumTail.
+  TermE = UnE TermTail.
+  UnE
+  = "MINUS" UnE              (. P("expr.9") .)
+  | "PLUS" UnE               (. P("expr.10") .)
+  | "NOT" UnE                (. P("expr.28") .)
+  | Fac PowTail.
+
+  (* the operators after a primary, for an expression begun by one *)
+  FullTail = PowTail TermTail SumTail RelTail AndTail OrTail.
+  OrTail = { "OROR" AndE     (. P("expr.27") .) }.
+  AndTail = { "ANDAND" RelE  (. P("expr.26") .) }.
+  RelTail =
+    [ "GT" SumE              (. NoRel; P("expr.20") .)
+    | "LT" SumE              (. NoRel; P("expr.21") .)
+    | "LE" SumE              (. NoRel; P("expr.22") .)
+    | "GE" SumE              (. NoRel; P("expr.23") .)
+    | "EQ" SumE              (. NoRel; P("expr.24") .)
+    | "NEQ" SumE             (. NoRel; P("expr.25") .)
+    ].
+  SumTail =
+    { "PLUS" TermE           (. P("expr.4") .)
+    | "MINUS" TermE          (. P("expr.5") .)
+    }.
+  TermTail =
+    { "STAR" UnE             (. P("expr.6") .)
+    | "SLASH" UnE            (. P("expr.7") .)
+    | "PERCENT" UnE          (. P("expr.8") .)
+    }.
+  PowTail = [ "CARET" UnE    (. P("expr.31") .) ].
+
+  Fac                        (. VAR k: INTEGER; .)
+  = "NUMBER"
+  | "VARNAME"
+    ( "ASSIGN" Expr          (. P("asgn.1") .)
+    |                        (. P("expr.2") .)
+    )
+  | "LPAREN" Expr "RPAREN"   (. P("expr.11") .)
+  | "LOG" "LPAREN" Expr "RPAREN" (. P("expr.29") .)
+  | "EXP" "LPAREN" Expr "RPAREN" (. P("expr.30") .)
+  | "SIN" "LPAREN" Expr "RPAREN" (. P("expr.32") .)
+  | "COS" "LPAREN" Expr "RPAREN" (. P("expr.33") .)
+  | "ATAN2" "LPAREN" Expr "COMMA" Expr "RPAREN" (. P("expr.34") .)
+  | "SQRT" "LPAREN" Expr "RPAREN" (. P("expr.35") .)
+  | "RAND" "LPAREN" "RPAREN" (. P("expr.36") .)
+  | "MAX" "LPAREN" Expr "COMMA" Expr "RPAREN" (. P("expr.37") .)
+  | "MIN" "LPAREN" Expr "COMMA" Expr "RPAREN" (. P("expr.38") .)
+  | "INT" "LPAREN" Expr "RPAREN" (. P("expr.39") .)
+  | PlaceOrExpr<k>           (. IF k # EXPR THEN SemErr("expression expected") END .).
+END Pic.

@@ -1,0 +1,417 @@
+%WHAT
+eqn's lexer by hand: Heirloom eqn's lex.c (gtc, getstr, cstr, define,
+  delim; globsize and globfont read their argument), with io.c's
+  eqn, getline and do_inline. NextEquation skips the document's text
+  to its next equation, a display one after a .EQ line or one inside
+  the delimiters; Scan then gives its tokens, and EOF at its end
+%IMPORTS
+%CONSTS
+  ssize = 400;  (*lex.c's SSIZE: the longest token*)
+  pushback = 300;  (*lex.c's PUSHBACK*)
+  ibufLen = pushback + ssize;  (*lex.c's ibuf*)
+  tokLen = 2 * ssize + 8;  (*room for a token's backslashes, which getstr does not count*)
+  (*getstr's states*)
+  INI = 0; OTH = 1; SP = 2; C1 = 3; C2 = 4; PB = 5;
+  (*the keywords that are not tokens*)
+  KDefine = -10; KNDefine = -11; KDelim = -12; KGsize = -13; KGfont = -14;
+  KInclude = -15; KEN = -16;
+%TYPES
+  (*A name define has given (lookup.c's deftbl), and its text*)
+  Def = POINTER TO DefDesc;
+  DefDesc = RECORD
+    name, defn: String;
+    next: Def
+  END;
+
+  Scanner* = POINTER TO ScannerDesc;
+  ScannerDesc* = RECORD
+    buffer*: Buffer;
+    errors*: Errors;
+    fatal*: BOOLEAN;  (*the input cannot go on, as after eqn's FATAL: Scan gives EOF*)
+    hang*: BOOLEAN;  (*eqn would loop for ever here, copying EOF after an equation*)
+    tokens, pt: Token;  (*for Peek*)
+    doc: Buffer; line: LONGINT;  (*the document, and its lines read*)
+    ibuf: ARRAY ibufLen OF CHAR; ip: LONGINT;  (*characters pushed back; a stack*)
+    lastchar: Char;  (*the last character read from the document*)
+    lefteq, righteq: Char;  (*the delimiters, as signed chars; 0 for none*)
+    defs: Def;
+    token: ARRAY tokLen OF CHAR;
+    ln: String; llen: LONGINT;  (*getline's line*)
+    ended: BOOLEAN;  (*the equation's EOF is given: Scan gives EOF until NextEquation*)
+    done: BOOLEAN;  (*the document is read*)
+    display, inl: BOOLEAN  (*in a display equation, or one in a line*)
+  END;
+%VARS
+%BODY
+(* ---------- Scanner ---------- *)
+
+PROCEDURE (s: Scanner) Fatal(msg, arg: ARRAY OF CHAR);
+BEGIN
+  IF ~s.fatal THEN
+    s.fatal := TRUE;
+    Err.String("eqn: fatal error: "); Err.String(msg); Err.String(arg); Err.Ln
+  END
+END Fatal;
+
+PROCEDURE (s: Scanner) Warn(msg, arg: ARRAY OF CHAR);
+BEGIN Err.String("eqn: "); Err.String(msg); Err.String(arg); Err.Ln
+END Warn;
+
+(*c as C's signed char holds it*)
+PROCEDURE Signed(c: CHAR): Char;
+  VAR v: Char;
+BEGIN
+  v := ORD(c); IF v >= 128 THEN DEC(v, 256) END;
+  RETURN v
+END Signed;
+
+(*lex.c's gtc: a character pushed back, or the document's next*)
+PROCEDURE (s: Scanner) Gtc(): Char;
+  VAR c: Char;
+BEGIN
+  IF s.fatal THEN RETURN EOF END;
+  IF s.ip > 0 THEN DEC(s.ip); RETURN Signed(s.ibuf[s.ip]) END;
+  c := s.doc.Read(); s.lastchar := c;
+  IF c = EOL THEN INC(s.line) END;
+  RETURN c
+END Gtc;
+
+(*lex.c's putbak, kept as a char*)
+PROCEDURE (s: Scanner) Putbak(c: Char);
+BEGIN
+  IF s.ip >= ibufLen THEN s.Fatal("ibuf overflowed", "")  (*eqn writes past it*)
+  ELSE s.ibuf[s.ip] := CHR(c MOD 256); INC(s.ip)
+  END
+END Putbak;
+
+(*lex.c's pbstr*)
+PROCEDURE (s: Scanner) PbStr(str: String);
+  VAR n: LONGINT;
+BEGIN
+  IF s.ip >= pushback THEN s.Fatal("pushback overflow", ""); RETURN END;
+  n := 0; WHILE str[n] # 0X DO INC(n) END;
+  WHILE n > 0 DO DEC(n); s.Putbak(ORD(str[n])) END
+END PbStr;
+
+PROCEDURE (s: Scanner) FindDef(name: ARRAY OF CHAR): Def;
+  VAR d: Def;
+BEGIN
+  d := s.defs;
+  WHILE (d # NIL) & (d.name^ # name) DO d := d.next END;
+  RETURN d
+END FindDef;
+
+(*A character that ends a token, and getstr gives back*)
+PROCEDURE (s: Scanner) Ender(c: Char): BOOLEAN;
+BEGIN
+  RETURN (c = ORD("{")) OR (c = ORD("}")) OR (c = ORD('"')) OR (c = ORD("~"))
+    OR (c = ORD("^")) OR (c = s.righteq)
+END Ender;
+
+(*lex.c's getstr: a word into t, at most n characters; TRUE if it is a
+  .EN ("." then blanks then "EN"). A word that is "." and more, but not
+  .EN, is given back after its "."*)
+PROCEDURE (s: Scanner) GetStr(VAR t: ARRAY OF CHAR; n: LONGINT): BOOLEAN;
+  VAR c: Char; p: LONGINT; st: INTEGER; tf: BOOLEAN;
+BEGIN
+  st := INI; p := 0; tf := FALSE;
+  REPEAT c := s.Gtc() UNTIL (c # ORD(" ")) & (c # EOL);
+  IF c = EOF THEN t[0] := 0X; RETURN FALSE END;
+  (*EOF does not end it: eqn stores it, as a 0FFX, until the word is too long*)
+  WHILE ~s.fatal & (((c # ORD(" ")) & (c # 9)) OR (st = SP)) & (c # EOL) & ~s.Ender(c) DO
+    IF c = ORD("\") THEN
+      c := s.Gtc();
+      IF c # ORD('"') THEN t[p] := "\"; INC(p) END
+    END;
+    CASE st OF
+    | INI: IF c = ORD(".") THEN st := SP ELSE st := OTH END
+    | SP: IF c = ORD("E") THEN st := C1 ELSIF (c # ORD(" ")) & (c # 9) THEN st := PB END
+    | C1: IF c = ORD("N") THEN st := C2 ELSE st := PB END
+    | C2: st := PB
+    ELSE
+    END;
+    t[p] := CHR(c MOD 256); INC(p);
+    IF st = PB THEN tf := TRUE; c := ORD(" ")  (*goto TF*)
+    ELSE
+      DEC(n);
+      IF n <= 0 THEN t[p] := 0X; s.Fatal("token too long: ", t)
+      ELSE c := s.Gtc()
+      END
+    END
+  END;
+  IF ~tf & (s.Ender(c) OR (c = 9)) THEN s.Putbak(c) END;
+  IF (st = SP) OR (st = C1) OR (st = PB) THEN
+    WHILE p > 1 DO DEC(p); s.Putbak(ORD(t[p])) END
+  END;
+  t[p] := 0X;
+  RETURN st = C2
+END GetStr;
+
+(*lex.c's cstr: a string into t, between quotes (any character) when
+  quote, else up to a blank; TRUE if it is too long, or empty*)
+PROCEDURE (s: Scanner) CStr(VAR t: ARRAY OF CHAR; quote: BOOLEAN; maxs: LONGINT): BOOLEAN;
+  VAR del, c: Char; i: LONGINT;
+BEGIN
+  t[0] := 0X;
+  REPEAT del := s.Gtc() UNTIL (del # ORD(" ")) & (del # 9);
+  IF quote THEN
+    i := 0;
+    LOOP
+      c := s.Gtc();
+      IF (c = del) OR (c = EOF) THEN EXIT END;
+      t[i] := CHR(c MOD 256); INC(i);
+      IF i >= maxs THEN RETURN TRUE END
+    END
+  ELSE
+    IF del = EOL THEN RETURN TRUE END;
+    t[0] := CHR(del MOD 256); i := 1;
+    LOOP
+      c := s.Gtc();
+      IF (c = ORD(" ")) OR (c = 9) OR (c = EOL) OR (c = EOF) THEN EXIT END;
+      t[i] := CHR(c MOD 256); INC(i);
+      IF i >= maxs THEN RETURN TRUE END
+    END
+  END;
+  t[i] := 0X;
+  IF c = EOF THEN s.Fatal("Unexpected end of input at ", t) END;
+  RETURN FALSE
+END CStr;
+
+(*lex.c's define: define (and tdefine) keep a name's text; ndefine
+  only reads it*)
+PROCEDURE (s: Scanner) Define(type: INTEGER);
+  VAR name: String; d: Def;
+BEGIN
+  IF s.GetStr(s.token, ssize) THEN END;  (*a .EN here is only a name*)
+  IF s.fatal THEN RETURN END;
+  IF type # KDefine THEN
+    IF s.CStr(s.token, TRUE, ssize) THEN END;  (*too long: the rest is read as tokens*)
+    RETURN
+  END;
+  name := NewString(s.token);
+  IF s.CStr(s.token, TRUE, ssize) THEN s.token[ssize - 1] := 0X; s.Fatal("Unterminated definition at ", s.token) END;
+  IF s.fatal THEN RETURN END;
+  d := s.FindDef(name^);
+  IF d = NIL THEN NEW(d); d.name := name; d.next := s.defs; s.defs := d END;
+  d.defn := NewString(s.token)
+END Define;
+
+(*lex.c's delim*)
+PROCEDURE (s: Scanner) Delim;
+BEGIN
+  IF s.CStr(s.token, FALSE, ssize) THEN s.token[ssize - 1] := 0X; s.Fatal("Bizarre delimiters at ", s.token) END;
+  IF s.fatal THEN RETURN END;
+  s.lefteq := Signed(s.token[0]); s.righteq := Signed(s.token[1]);
+  IF (s.lefteq = ORD("o")) & (s.righteq = ORD("f")) THEN s.lefteq := 0; s.righteq := 0 END
+END Delim;
+
+(*The kind of keyword w (lookup.c's keyword, as eqn has them); noKind
+  if it is none*)
+PROCEDURE Keyword(w: ARRAY OF CHAR): INTEGER;
+  VAR k: INTEGER;
+BEGIN
+  k := noKind;
+  IF w = "sub" THEN k := SUBSym ELSIF w = "sup" THEN k := SUPSym
+  ELSIF w = ".EN" THEN k := KEN
+  ELSIF w = "from" THEN k := FROM_Sym ELSIF w = "to" THEN k := TO_Sym
+  ELSIF w = "sum" THEN k := SUMSym ELSIF w = "hat" THEN k := HATSym
+  ELSIF w = "vec" THEN k := VECSym ELSIF w = "dyad" THEN k := DYADSym
+  ELSIF w = "dot" THEN k := DOTSym ELSIF w = "dotdot" THEN k := DOTDOTSym
+  ELSIF w = "bar" THEN k := BARSym ELSIF w = "tilde" THEN k := TILDESym
+  ELSIF w = "under" THEN k := UNDERSym ELSIF w = "prod" THEN k := PRODSym
+  ELSIF (w = "int") OR (w = "integral") THEN k := INTSym
+  ELSIF w = "union" THEN k := UNIONSym ELSIF w = "inter" THEN k := INTERSym
+  ELSIF w = "pile" THEN k := PILESym ELSIF w = "lpile" THEN k := LPILESym
+  ELSIF w = "cpile" THEN k := CPILESym ELSIF w = "rpile" THEN k := RPILESym
+  ELSIF w = "over" THEN k := OVERSym ELSIF w = "sqrt" THEN k := SQRTSym
+  ELSIF w = "above" THEN k := ABOVESym ELSIF w = "size" THEN k := SIZESym
+  ELSIF w = "font" THEN k := FONTSym ELSIF w = "fat" THEN k := FATSym
+  ELSIF w = "roman" THEN k := ROMANSym ELSIF w = "italic" THEN k := ITALICSym
+  ELSIF w = "bold" THEN k := BOLDSym
+  ELSIF w = "left" THEN k := LEFTSym ELSIF w = "right" THEN k := RIGHTSym
+  ELSIF w = "delim" THEN k := KDelim
+  ELSIF (w = "define") OR (w = "tdefine") THEN k := KDefine
+  ELSIF w = "ndefine" THEN k := KNDefine
+  ELSIF (w = "gsize") OR (w = ".gsize") THEN k := KGsize
+  ELSIF w = "gfont" THEN k := KGfont
+  ELSIF w = "include" THEN k := KInclude
+  ELSIF w = "up" THEN k := UPSym ELSIF w = "down" THEN k := DOWNSym
+  ELSIF w = "fwd" THEN k := FWDSym ELSIF w = "back" THEN k := BACKSym
+  ELSIF w = "mark" THEN k := MARKSym ELSIF w = "lineup" THEN k := LINEUPSym
+  ELSIF w = "matrix" THEN k := MATRIXSym ELSIF w = "col" THEN k := COLSym
+  ELSIF w = "lcol" THEN k := LCOLSym ELSIF w = "ccol" THEN k := CCOLSym
+  ELSIF w = "rcol" THEN k := RCOLSym
+  END;
+  RETURN k
+END Keyword;
+
+(*A token of kind k, its value v*)
+PROCEDURE (s: Scanner) Tok(k: INTEGER; v: ARRAY OF CHAR): Token;
+  VAR t: Token;
+BEGIN
+  NEW(t); t.kind := k; t.val := NewString(v); t.line := s.line + 1; t.col := 1; t.pos := -1;
+  IF k = EOFSym THEN s.ended := TRUE END;
+  RETURN t
+END Tok;
+
+(*A quoted string, its " read*)
+PROCEDURE (s: Scanner) QText(): Token;
+  VAR c: Char; sp: LONGINT;
+BEGIN
+  sp := 0;
+  LOOP
+    c := s.Gtc();
+    IF (c = ORD('"')) OR (c = EOL) OR s.fatal THEN EXIT END;
+    IF c = ORD("\") THEN
+      c := s.Gtc();
+      IF c # ORD('"') THEN s.token[sp] := "\"; INC(sp) END
+    END;
+    s.token[sp] := CHR(c MOD 256); INC(sp);
+    IF sp >= ssize THEN s.token[20] := 0X; s.Fatal("quoted string too long: ", s.token) END
+  END;
+  s.token[sp] := 0X;
+  IF s.fatal THEN RETURN s.Tok(EOFSym, "") END;
+  IF c = EOL THEN s.Warn('missing " in ', s.token) END;
+  RETURN s.Tok(QTEXTSym, s.token)
+END QText;
+
+(*lex.c's yylex: the next token of the equation*)
+PROCEDURE (s: Scanner) NextToken(): Token;
+  VAR c: Char; d: Def; k: INTEGER; temp: ARRAY 64 OF CHAR;
+BEGIN
+  LOOP
+    IF s.fatal OR s.ended THEN RETURN s.Tok(EOFSym, "") END;
+    REPEAT c := s.Gtc() UNTIL (c # ORD(" ")) & (c # EOL);
+    IF c = EOF THEN RETURN s.Tok(EOFSym, "")
+    ELSIF c = ORD("~") THEN RETURN s.Tok(SPACESym, "~")
+    ELSIF c = ORD("^") THEN RETURN s.Tok(THINSym, "^")
+    ELSIF c = 9 THEN RETURN s.Tok(TABSym, "")
+    ELSIF c = ORD("{") THEN RETURN s.Tok(LBRACESym, "{")
+    ELSIF c = ORD("}") THEN RETURN s.Tok(RBRACESym, "}")
+    ELSIF c = ORD('"') THEN RETURN s.QText()
+    ELSIF c = s.righteq THEN RETURN s.Tok(EOFSym, "")
+    END;
+    s.Putbak(c);
+    IF s.GetStr(s.token, ssize) OR s.fatal THEN RETURN s.Tok(EOFSym, "") END;
+    d := s.FindDef(s.token);
+    IF d # NIL THEN
+      s.Putbak(ORD(" ")); s.PbStr(d.defn); s.Putbak(ORD(" "))
+    ELSE
+      k := Keyword(s.token);
+      IF k = noKind THEN RETURN s.Tok(CONTIGSym, s.token)
+      ELSIF (k = KDefine) OR (k = KNDefine) THEN s.Define(k)
+      ELSIF k = KDelim THEN s.Delim
+      ELSIF (k = KGsize) OR (k = KGfont) THEN
+        IF s.GetStr(temp, 20) THEN END;
+        IF s.fatal THEN temp[20] := 0X END
+      ELSIF k = KInclude THEN s.Warn("Include not yet implemented", "")
+      ELSIF k = KEN THEN RETURN s.Tok(EOFSym, "")  (*getstr has found it already*)
+      ELSE RETURN s.Tok(k, s.token)
+      END
+    END
+  END
+END NextToken;
+
+PROCEDURE (s: Scanner) Scan*(): Token;
+BEGIN
+  IF s.tokens.next = NIL THEN s.tokens := s.NextToken() ELSE s.tokens := s.tokens.next END;
+  s.pt := s.tokens;
+  RETURN s.tokens
+END Scan;
+
+PROCEDURE (s: Scanner) Peek*(): Token;
+BEGIN
+  IF s.pt.next = NIL THEN s.pt.next := s.NextToken() END;
+  s.pt := s.pt.next;
+  RETURN s.pt
+END Peek;
+
+PROCEDURE (s: Scanner) ResetPeek*;
+BEGIN s.pt := s.tokens
+END ResetPeek;
+
+(* ---------- io.c ---------- *)
+
+(*io.c's getline: a line into ln, and what ended it: EOL, EOF, or the
+  left delimiter, outside troff's escapes*)
+PROCEDURE (s: Scanner) GetLine(): Char;
+  VAR c: Char; esc, par, brack, i: LONGINT; new: String;
+BEGIN
+  s.llen := 0; esc := 0; par := 0; brack := 0;
+  LOOP
+    c := s.Gtc();
+    IF s.llen + 1 >= LEN(s.ln^) THEN
+      NEW(new, 2 * LEN(s.ln^)); FOR i := 0 TO s.llen - 1 DO new[i] := s.ln[i] END; s.ln := new
+    END;
+    s.ln[s.llen] := CHR(c MOD 256); INC(s.llen);
+    IF c = ORD("\") THEN INC(esc)
+    ELSE
+      IF (c = EOL) OR (c = EOF) OR (c = s.lefteq) & (esc = 0) & (par = 0) & (brack = 0) THEN EXIT END;
+      IF par > 0 THEN DEC(par) END;
+      IF (brack # 0) & (c = ORD("]")) THEN brack := 0 END;
+      IF esc # 0 THEN
+        IF (c = ORD("*")) OR (c = ORD("f")) OR (c = ORD("g")) OR (c = ORD("k")) OR (c = ORD("n"))
+            OR (c = ORD("P")) OR (c = ORD("V")) OR (c = ORD("Y")) THEN
+        ELSIF c = ORD("(") THEN INC(par, 2)
+        ELSIF c = ORD("[") THEN INC(brack)
+        ELSE esc := 0
+        END
+      END
+    END
+  END;
+  s.ln[s.llen] := 0X;
+  RETURN c
+END GetLine;
+
+(*An equation begins*)
+PROCEDURE (s: Scanner) Start;
+BEGIN
+  s.ended := FALSE; NEW(s.tokens); s.pt := s.tokens
+END Start;
+
+(*io.c's eqn and do_inline: read the document up to its next equation,
+  and TRUE; or FALSE at its end*)
+PROCEDURE (s: Scanner) NextEquation*(): BOOLEAN;
+  VAR c, type: Char; p: LONGINT;
+BEGIN
+  IF s.fatal OR s.done THEN RETURN FALSE END;
+  IF s.display THEN  (*after .EN, the rest of its line*)
+    s.display := FALSE;
+    IF s.lastchar = EOF THEN s.done := TRUE; RETURN FALSE END;
+    IF s.lastchar # EOL THEN
+      REPEAT c := s.Gtc() UNTIL (c = EOL) OR (c = EOF);
+      IF c = EOF THEN s.done := TRUE; s.hang := TRUE; RETURN FALSE END
+    END
+  ELSIF s.inl THEN  (*more of the line, perhaps another equation*)
+    s.inl := FALSE;
+    IF s.GetLine() = s.lefteq THEN s.inl := TRUE; s.Start; RETURN TRUE END
+  END;
+  LOOP
+    type := s.GetLine();
+    IF s.fatal OR (type = EOF) THEN s.done := TRUE; RETURN FALSE END;
+    IF type = s.lefteq THEN s.inl := TRUE; s.Start; RETURN TRUE
+    ELSIF s.ln[0] = "." THEN
+      p := 1; WHILE (s.ln[p] = " ") OR (s.ln[p] = 9X) DO INC(p) END;
+      IF (s.ln[p] = "E") & (s.ln[p + 1] = "Q") THEN s.display := TRUE; s.Start; RETURN TRUE END
+    END
+  END
+END NextEquation;
+
+(*eqn's -d option: the delimiters, l and r*)
+PROCEDURE (s: Scanner) SetDelims*(l, r: CHAR);
+BEGIN s.lefteq := Signed(l); s.righteq := Signed(r)
+END SetDelims;
+
+(*A scanner for the troff document in b*)
+PROCEDURE NewScanner*(b: Buffer): Scanner;
+  VAR s: Scanner;
+BEGIN
+  NEW(s); s.buffer := b; s.errors := NewErrors();
+  NEW(s.tokens); s.pt := s.tokens;
+  s.doc := b; s.line := 0; s.fatal := FALSE; s.hang := FALSE;
+  s.ip := 0; s.lastchar := 0; s.lefteq := 0; s.righteq := 0; s.defs := NIL;
+  NEW(s.ln, 256); s.llen := 0;
+  s.ended := TRUE; s.done := FALSE; s.display := FALSE; s.inl := FALSE;
+  RETURN s
+END NewScanner;
+%INIT

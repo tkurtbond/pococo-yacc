@@ -1,0 +1,394 @@
+COMPILER Grap
+(* grap's grammar (Heirloom grap/grap.y) as LL(1), on named tokens. Each
+   action prints the label of the grap.y rule bison would reduce there.
+   All 47 of bison's conflicts resolve to shift, which is Coco's greedy
+   choice. *)
+IMPORT Out;
+
+  PROCEDURE P(s: ARRAY OF CHAR);
+  BEGIN Out.String(s); Out.Ln
+  END P;
+
+  (* the relational operators are %nonassoc: a second one is an error *)
+  PROCEDURE NoRel;
+    VAR k: INTEGER;
+  BEGIN
+    k := la.kind;
+    IF (k = GTSym) OR (k = LTSym) OR (k = LESym) OR (k = GESym)
+       OR (k = EQSym) OR (k = NESym) THEN SemErr("nonassociative")
+    END
+  END NoRel;
+TOKENS
+  GRAPH
+  ST
+  FRAME
+  TICKS
+  GRID
+  NEXT
+  AT
+  PIC
+  ASSIGN
+  PRINT
+  NUMBER
+  MINUS
+  PLUS
+  LABEL
+  SIDE
+  UP
+  DOWN
+  WIDTH
+  HEIGHT
+  DOT
+  DASH
+  SOLID
+  INVIS
+  OFF
+  IN
+  OUT
+  FROM_
+  TO_
+  BY
+  STAR
+  SLASH
+  X
+  Y
+  LINE
+  CIRCLE
+  RADIUS
+  STRING
+  SPRINTF
+  LPAREN
+  RPAREN
+  COMMA
+  JUST
+  SIZE
+  COORD
+  LOG
+  PLOT
+  DRAW
+  NEW
+  COPY
+  THRU
+  DEFNAME
+  UNTIL
+  FOR
+  DOSTR
+  IF_
+  THEN
+  ELSE
+  AND
+  OR
+  EQ
+  NE
+  NAME
+  VARNAME
+  NOT
+  GT
+  LT
+  LE
+  GE
+  PERCENT
+  CARET
+  EXP
+  SIN
+  COS
+  ATAN2
+  SQRT
+  RAND
+  MAX
+  MIN
+  INT
+PRODUCTIONS
+  Grap
+  = ( StatList | Graph StatList ) { Graph StatList } (. P("top.1") .)
+  |                          (. P("top.2") .).
+  Graph = GRAPH            (. P("graph.1") .).
+  (* A first empty statement is the shift of ST alone (statlist.1). *)
+  StatList
+  = ( ST | Stat ST       (. P("statlist.2") .)
+    )
+    { [ Stat ] ST          (. P("statlist.3") .)
+    }.
+
+  Stat
+  = FRAME                  (. P("framelist.2") .)
+    { FrameItem }            (. P("stat.1") .)
+  | TICKS TickAttr { TickAttr } (. P("ticks.1"); P("stat.2") .)
+  | GRID GridAttr { GridAttr } (. P("grid.1"); P("stat.3") .)
+  | Label                    (. P("stat.4") .)
+  | Coord
+  | Plot                     (. P("stat.6") .)
+  | Line                     (. P("stat.7") .)
+  | Circle                   (. P("stat.8") .)
+  | Draw
+  | NEXT OptName AT Point OptDesc (. P("next.1"); P("stat.10") .)
+  | PIC                    (. P("stat.11") .)
+  | For
+  | If
+  | Copy
+  | NumList                  (. P("stat.15") .)
+  | Name ASSIGN Expr       (. P("assign.1") .)
+  | PRINT
+    ( Expr                   (. P("stat.17") .)
+    | String                 (. P("stat.18") .)
+    ).
+
+  NumList = Number           (. P("numlist.1") .)
+    { Number                 (. P("numlist.2") .)
+    | Comma Number           (. P("numlist.3") .)
+    }.
+  Number
+  = NUMBER
+  | MINUS NUMBER         (. P("number.2") .)
+  | PLUS NUMBER          (. P("number.3") .).
+
+  Label = LABEL
+    ( SIDE |               (. P("optside.2") .)
+    ) StringList { LabAttr } (. P("label.1") .).
+  LabAttr
+  = UP Expr                (. P("labattr.1") .)
+  | DOWN Expr              (. P("labattr.2") .)
+  | SIDE Expr              (. P("labattr.3") .)
+  | WIDTH Expr             (. P("labattr.4") .).
+
+  FrameItem
+  = HEIGHT Expr            (. P("frameitem.1") .)
+  | WIDTH Expr             (. P("frameitem.2") .)
+  | SIDE LineDesc          (. P("frameitem.3") .)
+  | LineDesc                 (. P("frameitem.4") .).
+  LineDesc = ( DOT | DASH | SOLID | INVIS )
+    ( Expr |                 (. P("optexpr.2") .)
+    )                        (. P("linedesc.1") .).
+  OptDesc = LineDesc |       (. P("optdesc.2") .).
+
+  (* SIDE then OFF, an expression, or nothing *)
+  TickAttr
+  = SIDE ( OFF           (. P("tickattr.8") .)
+           | Expr            (. P("labattr.3") .)
+           |                 (. P("tickattr.1") .)
+           )
+  | IN ( Expr              (. P("tickattr.2") .)
+         |                   (. P("tickattr.4") .)
+         )
+  | OUT ( Expr             (. P("tickattr.3") .)
+          |                  (. P("tickattr.5") .)
+          )
+  | AT OptName TickList    (. P("tickattr.6") .)
+  | Iterator                 (. P("tickattr.7") .)
+  | OFF                    (. P("tickattr.9") .)
+  | UP Expr                (. P("labattr.1") .)
+  | DOWN Expr              (. P("labattr.2") .)
+  | WIDTH Expr             (. P("labattr.4") .).
+  TickList = TickPoint { Comma TickPoint }.
+  TickPoint = Expr ( String  (. P("tickpoint.2") .)
+                   |         (. P("tickpoint.1") .)
+                   ).
+  Iterator = FROM_ OptName Expr TO_ OptName Expr
+    ( BY Optop Expr OptString (. P("iterator.1") .)
+    | OptString              (. P("iterator.2") .)
+    ).
+  Optop
+  = PLUS (. P("optop.1") .) | MINUS (. P("optop.2") .)
+  | STAR (. P("optop.3") .) | SLASH (. P("optop.4") .)
+  | (. P("optop.5") .).
+  OptString = String         (. P("optstring.1") .)
+  |                          (. P("optstring.2") .).
+
+  GridAttr
+  = SIDE ( Expr            (. P("labattr.3") .)
+           |                 (. P("gridattr.1") .)
+           )
+  | X                      (. P("gridattr.2") .)
+  | Y                      (. P("gridattr.3") .)
+  | LineDesc                 (. P("gridattr.4") .)
+  | AT OptName TickList    (. P("gridattr.5") .)
+  | Iterator                 (. P("gridattr.6") .)
+  | TICKS OFF            (. P("gridattr.7") .)
+  | OFF                    (. P("gridattr.8") .)
+  | UP Expr                (. P("labattr.1") .)
+  | DOWN Expr              (. P("labattr.2") .)
+  | WIDTH Expr             (. P("labattr.4") .).
+
+  Line = LINE
+    ( FROM_ Point TO_ Point OptDesc (. P("line.1") .)
+    | OptDesc FROM_ Point TO_ Point (. P("line.2") .)
+    ).
+  Circle = CIRCLE
+    ( RADIUS Expr AT Point (. P("circle.1") .)
+    | AT Point ( RADIUS Expr (. P("circle.2") .)
+                        |    (. P("circle.3") .)
+                        )
+    ).
+
+  StringList = String { String (. P("stringlist.2") .) }.
+  String
+  = STRING SAttrList       (. P("string.1") .)
+  | SPRINTF LPAREN STRING
+    ( RPAREN SAttrList     (. P("string.2") .)
+    | COMMA Expr           (. P("exprlist.1") .)
+      { COMMA Expr         (. P("exprlist.2") .)
+      } RPAREN SAttrList   (. P("string.3") .)
+    ).
+  (* an attribute list begins with its first attribute, not empty *)
+  SAttrList = StringAttr { StringAttr } | (. P("sattrlist.3") .).
+  StringAttr
+  = JUST                   (. P("stringattr.1") .)
+  | SIZE Optop Expr        (. P("stringattr.2") .).
+
+  Coord = COORD OptName
+    ( CoordItem { CoordItem } (. P("coord.1") .)
+    |                        (. P("coord.2") .)
+    ).
+  CoordItem                  (. VAR r: BOOLEAN; .)
+  = LOG
+    ( X ( LOG Y        (. P("coordlog.3") .)
+          |                  (. P("coordlog.1") .)
+          )
+    | Y ( LOG X        (. P("coordlog.4") .)
+          |                  (. P("coordlog.2") .)
+          )
+    | LOG                  (. P("coordlog.5") .)
+    )                        (. P("coorditem.1") .)
+  | X
+    ( FROM_ OptName Expr TO_ Expr (. P("coorditem.6") .)
+    | PointOrRange<TRUE, r>        (. IF r THEN P("coorditem.4") ELSE P("coorditem.2") END .)
+    )
+  | Y
+    ( FROM_ OptName Expr TO_ Expr (. P("coorditem.7") .)
+    | PointOrRange<TRUE, r>        (. IF r THEN P("coorditem.5") ELSE P("coorditem.3") END .)
+    ).
+
+  Plot
+  = StringList AT Point (. P("plot.1") .)
+  | PLOT
+    ( StringList AT Point (. P("plot.2") .)
+    | Expr OptString AT Point (. P("plot.3") .)
+    ).
+
+  (* optdesc empty before a string is the shift of the string (draw.3) *)
+  Draw = ( DRAW | NEW ) OptName
+    ( LineDesc ( String      (. P("draw.2") .)
+               |             (. P("draw.1") .)
+               )
+    | String OptDesc         (. P("draw.3") .)
+    ).
+
+  Copy = COPY CopyAttr { CopyAttr } (. P("copy.1") .).
+  CopyAttr
+  = String                   (. P("copyattr.1") .)
+  | THRU DEFNAME         (. P("copyattr.2") .)
+  | UNTIL String           (. P("copyattr.3") .).
+
+  (* The actions run before DOSTR and ELSE are taken, so before the
+     token after them is read, as bison's default reductions do:
+     forloop and ifstat push text back into the input. *)
+  For                        (. VAR f: INTEGER; .)
+  = FOR Name
+    ( FROM_                 (. f := 1 .)
+    | ASSIGN               (. f := 3 .)
+    ) Expr TO_ Expr
+    ( BY Optop Expr        (. IF f = 1 THEN P("for.1") ELSE P("for.3") END .)
+      DOSTR
+    |                        (. IF f = 1 THEN P("for.2") ELSE P("for.4") END .)
+      DOSTR
+    ).
+  If = IF_ IfExpr THEN
+    ( (. P("if.1") .) ELSE
+    |                        (. P("if.2") .)
+    ).
+  IfExpr
+  = ( Expr | StrExpr )
+    { AND StrExpr          (. P("if_expr.3") .)
+    | OR StrExpr           (. P("if_expr.4") .)
+    }.
+  StrExpr = STRING
+    ( EQ STRING          (. P("string_expr.1") .)
+    | NE STRING          (. P("string_expr.2") .)
+    ).
+
+  (* ---------- points ---------- *)
+
+  Point                      (. VAR r: BOOLEAN; .)
+  = PointOrRange<FALSE, r>.
+  (* optname expr comma expr, optname ( expr comma expr ), or
+     (for coord) optname expr TO expr; r says which was the last *)
+  PointOrRange<toOK: BOOLEAN; VAR r: BOOLEAN>
+  = OptName                  (. r := FALSE .)
+    ( LPAREN
+      ( StrExpr RPAREN     (. P("expr.3") .)
+        FullTail PointTail<toOK, r>
+      | Expr
+        ( Comma Expr RPAREN (. P("point.2") .)
+        | RPAREN           (. P("expr.12") .)
+          FullTail PointTail<toOK, r>
+        )
+      )
+    | Expr PointTail<toOK, r>
+    ).
+  PointTail<toOK: BOOLEAN; VAR r: BOOLEAN>
+  = Comma Expr               (. P("point.1") .)
+  | (. IF ~toOK THEN SemErr("comma expected") END .)
+    TO_ Expr                (. r := TRUE .).
+  Comma = COMMA            (. P("comma.1") .).
+  OptName = NAME           (. P("optname.1") .)
+  |                          (. P("optname.2") .).
+  Name = NAME | VARNAME.
+
+  (* ---------- expressions ---------- *)
+
+  Expr = AndE OrTail.
+  AndE = RelE AndTail.
+  RelE = SumE RelTail.
+  SumE = TermE SumTail.
+  TermE = UnE TermTail.
+  UnE
+  = MINUS UnE              (. P("expr.10") .)
+  | PLUS UnE               (. P("expr.11") .)
+  | NOT UnE                (. P("expr.32") .)
+  | Fac PowTail.
+
+  (* the operators after a primary, for an expression begun by one *)
+  FullTail = PowTail TermTail SumTail RelTail AndTail OrTail.
+  OrTail = { OR AndE       (. P("expr.31") .) }.
+  AndTail = { AND RelE     (. P("expr.30") .) }.
+  RelTail =
+    [ GT SumE              (. NoRel; P("expr.24") .)
+    | LT SumE              (. NoRel; P("expr.25") .)
+    | LE SumE              (. NoRel; P("expr.26") .)
+    | GE SumE              (. NoRel; P("expr.27") .)
+    | EQ SumE              (. NoRel; P("expr.28") .)
+    | NE SumE              (. NoRel; P("expr.29") .)
+    ].
+  SumTail =
+    { PLUS TermE           (. P("expr.5") .)
+    | MINUS TermE          (. P("expr.6") .)
+    }.
+  TermTail =
+    { STAR UnE             (. P("expr.7") .)
+    | SLASH UnE            (. P("expr.8") .)
+    | PERCENT UnE          (. P("expr.9") .)
+    }.
+  PowTail = [ CARET UnE    (. P("expr.15") .) ].
+
+  Fac
+  = NUMBER
+  | VARNAME
+    ( ASSIGN Expr          (. P("assign.1") .)
+    |                        (. P("expr.4") .)
+    )
+  | NAME ASSIGN Expr     (. P("assign.1") .)
+  | LPAREN
+    ( StrExpr RPAREN       (. P("expr.3") .)
+    | Expr RPAREN          (. P("expr.12") .)
+    )
+  | LOG LPAREN Expr RPAREN (. P("expr.13") .)
+  | EXP LPAREN Expr RPAREN (. P("expr.14") .)
+  | SIN LPAREN Expr RPAREN (. P("expr.16") .)
+  | COS LPAREN Expr RPAREN (. P("expr.17") .)
+  | ATAN2 LPAREN Expr COMMA Expr RPAREN (. P("expr.18") .)
+  | SQRT LPAREN Expr RPAREN (. P("expr.19") .)
+  | RAND LPAREN RPAREN (. P("expr.20") .)
+  | MAX LPAREN Expr COMMA Expr RPAREN (. P("expr.21") .)
+  | MIN LPAREN Expr COMMA Expr RPAREN (. P("expr.22") .)
+  | INT LPAREN Expr RPAREN (. P("expr.23") .).
+END Grap.
